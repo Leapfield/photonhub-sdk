@@ -12,12 +12,15 @@ radius-of-curvature penalty for such vertex chains.
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import numpy as np
 from scipy import sparse
 from scipy.special import expit
+
+from ._compat import caller_stacklevel
 
 if TYPE_CHECKING:  # pragma: no cover
     from .inverse_design import DesignRegion
@@ -33,6 +36,14 @@ _AREA_ROUNDING = 1e-9
 _DIFFERENCE_FLOOR = 1e-6
 # Candidate edge pairs the self-crossing test holds in memory at once.
 _PAIR_BLOCK = 1 << 20
+# A biased vertex whose two edges' outward normals satisfy 1 + n1.n2 at or
+# below this turns back on itself (an angle under about 0.16 degrees): its
+# miter offset, bias / cos(half the turn), is refused as unbounded.
+_MITER_REVERSAL = 1e-6
+# A biased vertex moved more than this many times the bias (a corner sharper
+# than 60 degrees) warns where the bias grows the corner's material: a
+# fabricated corner rounds instead.
+_MITER_WARN_RATIO = 2.0
 
 
 def _crossing_edges(points: np.ndarray) -> np.ndarray:
@@ -388,6 +399,34 @@ class PolygonProfile:
     when a pixel's covered fraction leaves ``[0, 1]``. With ``mirror`` the
     test covers the chain and its image, so a chain crossing the axis
     raises too.
+
+    ``bias_um`` renders a fabrication corner: the polygon at ``p`` (mirror
+    image included) is offset along its outward normals by ``bias_um``
+    microns, outward for a positive bias, inward for a negative one. Each
+    vertex moves by ``bias_um (n1 + n2) / (1 + n1 . n2)``, with ``n1`` and
+    ``n2`` the outward unit normals of its two edges (a miter join), so
+    every edge lies exactly ``|bias_um|`` from its unbiased line, sloped
+    edges included, and the mirror symmetry is kept. :meth:`jacobian`
+    chains the exact derivative of the offset vertices with respect to the
+    unbiased ones, which depends on the two neighbours of each vertex.
+    :meth:`density`, :meth:`polygon_um`, :meth:`chain_um` and
+    :meth:`difference_jacobian` give the biased polygon, and the simplicity
+    test checks it; :meth:`curvature_penalty` measures the design at zero
+    bias. A biased render raises when an edge has zero length (a mirrored
+    chain ending on its axis meets its image there, and the offset is not
+    continuous at such a point) or the polygon turns back on itself at a
+    vertex (the miter is unbounded). The miter moves a vertex
+    ``|bias_um| / sin(theta / 2)`` for a corner of ``theta``, far beyond the
+    bias at a sharp corner (0.29 um for a 10 nm bias at a 4-degree tip).
+    That is the exact offset where the bias shrinks the corner's material (a
+    negative bias at a convex corner, a positive one at a reflex notch),
+    but where it grows it (a positive bias at a convex corner, a negative
+    one at a notch) a fabricated corner rounds instead: there the render
+    warns, once per profile, when a vertex moves more than twice the bias
+    (a corner sharper than 60 degrees). Use
+    ``dataclasses.replace(profile, bias_um=dy)`` for the corners of one
+    profile, one :class:`~photonhub.inverse_design.SimulationCase` each.
+    Structures outside the region are the caller's to bias.
     """
 
     region: "DesignRegion"
@@ -396,6 +435,7 @@ class PolygonProfile:
     movable: Optional[Tuple[int, ...]] = None
     move: Optional[str] = None
     mirror: Optional[Tuple[str, float]] = None
+    bias_um: float = 0.0
 
     def __post_init__(self) -> None:
         plane = tuple(self.plane)
@@ -427,6 +467,9 @@ class PolygonProfile:
         if not move or len(set(move)) != len(move) or any(c not in plane for c in move):
             raise ValueError(f"move must name one or both plane axes {plane}")
         object.__setattr__(self, "move", move)
+        if not np.isfinite(self.bias_um):
+            raise ValueError("bias_um must be finite")
+        object.__setattr__(self, "bias_um", float(self.bias_um))
         # Base polygon in pixel units: integer anchors and exact fractions.
         full = verts
         if self.mirror is not None:
@@ -460,6 +503,7 @@ class PolygonProfile:
         mirror: Optional[Tuple[str, float]] = None,
         eps_min: float = 1.0,
         eps_max: float = 12.25,
+        bias_um: float = 0.0,
     ) -> "PolygonProfile":
         """Profile on a region of one cell per pixel in the plane and one
         pixel across the third axis, with equal pixels merged into boxes.
@@ -482,7 +526,7 @@ class PolygonProfile:
             center_um=center_um, size_um=size_um, dl_um=dl_um, shape=shape,
             eps_min=eps_min, eps_max=eps_max, merge_boxes=True)
         return cls(region=region, vertices_um=tuple(map(tuple, vertices_um)), plane=plane,
-                   movable=movable, move=move, mirror=mirror)
+                   movable=movable, move=move, mirror=mirror, bias_um=bias_um)
 
     def pad_ends(self, *, spacing_um: float, count: int) -> "PolygonProfile":
         """The same profile with ``count`` fixed vertices added on each end
@@ -570,14 +614,93 @@ class PolygonProfile:
         """Vertex fractions at ``params``: base fraction plus displacement."""
         return self._base_frac + (self._map @ params).reshape(-1, 2)
 
+    def _rendered_frac(self, params: np.ndarray, derivative: bool = False):
+        """Fractions of the polygon the render draws, the bias offset
+        included, and with ``derivative`` the sparse ``d(rendered)/d(frac)``
+        (None at zero bias, where it is the identity)."""
+        frac = self._frac(params)
+        if not self.bias_um:
+            return frac, None
+        return self._offset(frac, derivative)
+
+    def _offset(self, frac: np.ndarray, derivative: bool):
+        """The polygon at ``frac`` offset by ``bias_um`` along its outward
+        normals (miter joins), and optionally the exact
+        ``d(offset fractions)/d(fractions)``, rows and columns ``2 m + c``.
+
+        Normals are taken in microns, so a pitch that differs between the
+        two plane axes still gives a true normal offset. Vertex ``k`` moves
+        by ``b m_k`` with ``m_k = (n1 + n2) / (1 + n1 . n2)``, ``n1`` and
+        ``n2`` the outward unit normals of the edges into and out of it; then
+        ``n1 . (b m_k) = n2 . (b m_k) = b``. With ``n = s R u``, ``u = D/|D|``,
+        ``R`` the turn by -90 degrees and ``s`` the orientation,
+        ``dn/dD = s R (I - u u^T) / |D|`` and
+        ``dm/dn1 = (I - m n2^T) / (1 + n1 . n2)`` (likewise for ``n2``), and
+        ``D`` is the difference of the edge's two vertices, so ``m_k``
+        depends on vertices ``k - 1``, ``k`` and ``k + 1``."""
+        anchor = self._anchor
+        n = anchor.shape[0]
+        _, pitch = self._grid()
+        nxt = np.roll(np.arange(n), -1)
+        edge = ((anchor[nxt] - anchor).astype(float) + (frac[nxt] - frac)) * pitch
+        length = np.hypot(edge[:, 0], edge[:, 1])
+        if np.any(length == 0):
+            k = int(np.flatnonzero(length == 0)[0])
+            raise ValueError(
+                f"bias_um needs edges of nonzero length, but the edge from "
+                f"{self._vertex_name(k)} to {self._vertex_name(int(nxt[k]))} has none "
+                "(a mirrored chain ending on its axis meets its image there); move that "
+                "vertex off the axis or drop the repeated vertex")
+        s = _orientation(anchor, frac)
+        u = edge / length[:, None]
+        normal = s * np.stack([u[:, 1], -u[:, 0]], axis=1)
+        n_in = np.roll(normal, 1, axis=0)
+        den = 1.0 + np.sum(n_in * normal, axis=1)
+        if np.any(den <= _MITER_REVERSAL):
+            k = int(np.flatnonzero(den <= _MITER_REVERSAL)[0])
+            raise ValueError(
+                f"the polygon turns back on itself at {self._vertex_name(k)}, so its "
+                "bias offset (a miter) is unbounded there")
+        m = (n_in + normal) / den[:, None]
+        u_in = np.roll(u, 1, axis=0)
+        convex = s * (u_in[:, 0] * u[:, 1] - u_in[:, 1] * u[:, 0]) > 0
+        self._warn_sharp_miter(np.hypot(m[:, 0], m[:, 1]), convex == (self.bias_um > 0))
+        biased = frac + self.bias_um * m / pitch
+        if not derivative:
+            return biased, None
+        turn = np.array([[0.0, 1.0], [-1.0, 0.0]])
+        project = np.eye(2)[None] - u[:, :, None] * u[:, None, :]
+        d_normal = s * np.einsum("ab,nbc->nac", turn, project) / length[:, None, None]
+        eye = np.eye(2)[None]
+        a_in = np.einsum("nab,nbc->nac", eye - m[:, :, None] * normal[:, None, :],
+                         np.roll(d_normal, 1, axis=0)) / den[:, None, None]
+        a_out = np.einsum("nab,nbc->nac", eye - m[:, :, None] * n_in[:, None, :],
+                          d_normal) / den[:, None, None]
+        # Fraction units: d(new_k[a])/d(frac_j[b]) = b/pitch[a] dm_k[a]/dV_j[b] pitch[b].
+        scale = self.bias_um * pitch[None, :] / pitch[:, None]
+        k = np.arange(n)
+        rows, cols, vals = [2 * k, 2 * k + 1], [2 * k, 2 * k + 1], [np.ones(n), np.ones(n)]
+        for step, block in ((-1, -a_in), (0, a_in - a_out), (1, a_out)):
+            j = (k + step) % n
+            for a in (0, 1):
+                for b in (0, 1):
+                    rows.append(2 * k + a)
+                    cols.append(2 * j + b)
+                    vals.append(scale[a, b] * block[:, a, b])
+        jac = sparse.csr_matrix(
+            (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+            shape=(2 * n, 2 * n))
+        return biased, jac
+
     def polygon_um(self, p) -> np.ndarray:
-        """The full polygon at ``p``, shape ``(num_vertices, 2)`` in plane order."""
+        """The full polygon at ``p`` as rendered, the bias offset included,
+        shape ``(num_vertices, 2)`` in plane order."""
         lo, pitch = self._grid()
-        return lo + (self._anchor + self._frac(self._params(p))) * pitch
+        return lo + (self._anchor + self._rendered_frac(self._params(p))[0]) * pitch
 
     def chain_um(self, p) -> np.ndarray:
-        """The vertices listed in ``vertices_um`` at ``p`` (the chain, without
-        its mirror image), shape ``(len(vertices_um), 2)``."""
+        """The vertices listed in ``vertices_um`` at ``p`` as rendered (the
+        chain, without its mirror image), shape ``(len(vertices_um), 2)``."""
         return self.polygon_um(p)[:len(self.vertices_um)]
 
     def _shape(self) -> Tuple[int, int, int]:
@@ -598,6 +721,25 @@ class PolygonProfile:
         c = 3 - a - b
         index = np.arange(self.region.n_params).reshape(self.region.shape)
         return np.transpose(index, (a, b, c))
+
+    def _warn_sharp_miter(self, ratio: np.ndarray, grows: np.ndarray) -> None:
+        """Warn once per profile when the bias moves a vertex more than
+        ``_MITER_WARN_RATIO`` times the bias at a corner whose material it
+        grows (``grows``), where a fabricated corner rounds; where it
+        shrinks the material the miter is the exact offset. ``ratio`` is
+        ``|m_k|``."""
+        ratio = np.where(grows, ratio, 0.0)
+        worst = int(np.argmax(ratio))
+        if ratio[worst] <= _MITER_WARN_RATIO or getattr(self, "_miter_warned", False):
+            return
+        object.__setattr__(self, "_miter_warned", True)
+        corner = np.degrees(2.0 * np.arcsin(min(1.0, 1.0 / ratio[worst])))
+        warnings.warn(
+            f"bias_um={self.bias_um:g}: the miter offset moves {self._vertex_name(worst)} "
+            f"{ratio[worst]:.3g} times the bias ({abs(self.bias_um) * ratio[worst]:.3g} um) "
+            f"at its {corner:.3g}-degree corner, where a fabricated corner rounds "
+            "instead; this corner's rendering overstates the bias",
+            UserWarning, stacklevel=caller_stacklevel())
 
     def _vertex_name(self, m: int) -> str:
         n_chain = len(self.vertices_um)
@@ -620,7 +762,7 @@ class PolygonProfile:
         Raises if two non-adjacent edges touch or cross (skipped with
         ``check_simple=False``) or a pixel's fraction leaves ``[0, 1]``."""
         n_a, n_b, _ = self._shape()
-        frac = self._frac(self._params(p))
+        frac, _ = self._rendered_frac(self._params(p))
         if check_simple:
             self._require_simple(frac)
         rho = _render_planar(self._anchor, frac, n_a, n_b)
@@ -640,11 +782,12 @@ class PolygonProfile:
         order, per micron of displacement. Raises if two non-adjacent edges
         touch or cross, unless ``check_simple=False``."""
         n_a, n_b, n_c = self._shape()
-        frac = self._frac(self._params(p))
+        frac, offset = self._rendered_frac(self._params(p), derivative=True)
         if check_simple:
             self._require_simple(frac)
         g = _boundary_matrix(self._anchor, frac, n_a, n_b)
-        return self._expand_rows((g @ self._map).tocoo(), n_b, n_c)
+        chain = self._map if offset is None else offset @ self._map
+        return self._expand_rows((g @ chain).tocoo(), n_b, n_c)
 
     def _expand_rows(self, planar: sparse.coo_matrix, n_b: int, n_c: int) -> sparse.csr_matrix:
         rows3 = self._region_rows()
@@ -672,13 +815,14 @@ class PolygonProfile:
         if not np.isfinite(h) or h <= 0:
             raise ValueError("step_um must be positive and finite")
         n_a, n_b, n_c = self._shape()
-        base = _render_planar(self._anchor, self._frac(params), n_a, n_b).ravel()
+        base = _render_planar(self._anchor, self._rendered_frac(params)[0], n_a, n_b).ravel()
         _, pitch = self._grid()
         rows, cols, vals = [], [], []
         for j in range(self.num_params):
             q = params.copy()
             q[j] += h
-            col = (_render_planar(self._anchor, self._frac(q), n_a, n_b).ravel() - base) / h
+            col = (_render_planar(self._anchor, self._rendered_frac(q)[0], n_a, n_b).ravel()
+                   - base) / h
             floor = _DIFFERENCE_FLOOR / pitch[self.plane.index(self.move[j % len(self.move)])]
             keep = np.flatnonzero(np.abs(col) > floor)
             rows.append(keep)
@@ -698,14 +842,17 @@ class PolygonProfile:
         With ``mirror`` the chain is ``vertices_um`` (the image has the same
         radii and is not counted again); without it, the closed polygon,
         every vertex with its two neighbours. Fixed vertices count as
-        neighbours and as points. Use it as ``penalty`` of
+        neighbours and as points. It measures the design at zero bias
+        whatever ``bias_um``, so every fabrication corner of one design gives
+        the same penalty. Use it as ``penalty`` of
         :func:`optimize_parametric`::
 
             penalty=lambda p: profile.curvature_penalty(
                 p, r0_um=0.15, alpha=..., kappa_per_um=...)
         """
         params = self._params(p)
-        poly = self.polygon_um(params)
+        lo, pitch = self._grid()
+        poly = lo + (self._anchor + self._frac(params)) * pitch
         n_chain = len(self.vertices_um)
         if self.mirror is not None:
             pts = poly[:n_chain]

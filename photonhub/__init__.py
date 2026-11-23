@@ -54,6 +54,7 @@ from . import materials
 from .constants import c0, eps0
 from .cost import CostEstimate, quote
 from .data import RunResult, SimulationMismatchError
+from .viewer import Viewer, view
 from .gds import GDSLayer, export_gds, import_gds, read_gds_cell_names
 from .hdf5 import convert_to_hdf5
 from .runners import (
@@ -69,7 +70,7 @@ from . import cloud
 from . import study
 from .spec_hash import spec_sha256
 from . import perturbation
-from .perturbation import SpatialMap, carrier_plasma, perturbed_medium, thermo_optic_index
+from .perturbation import SpatialMap, carrier_plasma, mapped_medium, thermo_optic_index
 from .cloud import gpus  # convenience: ph.gpus() == ph.cloud.gpus() (the GPU menu)
 from . import inverse_design
 from .inverse_design import (
@@ -80,32 +81,51 @@ from .inverse_design import (
     GradientResult,
     ModePower,
     ModeTransmission,
+    MultiCaseFiniteDifferenceResult,
+    MultiCaseGradientResult,
+    MultiCaseResult,
+    MultiPortGradientResult,
+    MultiPortModeTransmission,
     OptimizeResult,
     ParametricGradientResult,
     ParametricResult,
     PointIntensity,
     PolygonProfile,
+    PortPowerMerit,
+    PowerHinge,
+    SimulationCase,
     TransmissionPort,
     WidthProfile,
     assemble_gradient,
     build_adjoint_simulation,
     curvature_penalty,
     finite_difference_check,
+    multi_case_finite_difference_check,
+    multi_case_value_and_gradient,
     optimize,
+    optimize_multi_case,
     optimize_parametric,
     parametric_finite_difference_check,
     parametric_value_and_gradient,
     value_and_gradient,
 )
+from .subpixel_gradient import (
+    BoxDesign,
+    BoxWidthProfile,
+    SubpixelGradientResult,
+    subpixel_case,
+    subpixel_finite_difference_check,
+    subpixel_value_and_gradient,
+)
 
-__version__ = "0.1.7"
+__version__ = "0.1.8"
 
 __all__ = [
     "study",
     "perturbation",
     "SpatialMap",
     "carrier_plasma",
-    "perturbed_medium",
+    "mapped_medium",
     "thermo_optic_index",
     "spec_sha256",
     "c0",
@@ -154,6 +174,8 @@ __all__ = [
     "Simulation",
     "cloud",
     "RunResult",
+    "Viewer",
+    "view",
     "SimulationMismatchError",
     "SolverRunError",
     "Sphere",
@@ -182,8 +204,12 @@ __all__ = [
     "TransmissionPort",
     "ModeTransmission",
     "BroadbandModeTransmission",
+    "MultiPortModeTransmission",
+    "PortPowerMerit",
+    "PowerHinge",
     "GradientResult",
     "BroadbandGradientResult",
+    "MultiPortGradientResult",
     "FiniteDifferenceResult",
     "build_adjoint_simulation",
     "finite_difference_check",
@@ -193,9 +219,23 @@ __all__ = [
     "value_and_gradient",
     "parametric_value_and_gradient",
     "parametric_finite_difference_check",
+    "SimulationCase",
+    "MultiCaseGradientResult",
+    "MultiCaseFiniteDifferenceResult",
+    "MultiCaseResult",
+    "multi_case_value_and_gradient",
+    "multi_case_finite_difference_check",
     "assemble_gradient",
     "optimize",
     "optimize_parametric",
+    "optimize_multi_case",
+    # volume-smoothed shape gradients
+    "BoxDesign",
+    "BoxWidthProfile",
+    "SubpixelGradientResult",
+    "subpixel_value_and_gradient",
+    "subpixel_finite_difference_check",
+    "subpixel_case",
     "__version__",
 ]
 
@@ -205,6 +245,9 @@ _RENAMED = {
     # acronyms in caps
     "GdsLayer": "GDSLayer",
     "TfsfBox": "TFSFBox",
+    # renamed after 0.1.7; removed in the release after the one that first
+    # ships mapped_medium, which may come before 0.2
+    "perturbed_medium": "mapped_medium",
 }
 
 # Removed in 0.1.6. These were renamed in 0.1.2 (the cross-solver rename) and

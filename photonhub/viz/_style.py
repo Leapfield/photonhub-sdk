@@ -33,6 +33,7 @@ STRUCTURE_EDGE = "#222222"    # structure outline on the light epsilon views
 STRUCTURE_EDGE_FIELD = "#ffffff"
 STRUCTURE_EDGE_FIELD_HALO = "#00000073"
 STRUCTURE_EDGE_FIELD_LW = 1.1
+STRUCTURE_EDGE_FIELD_HALO_PT = 1.4  # the halo's width past the line, points
 
 # Primary-grid overlay (the ``grid=True`` mesh sanity-check): thin, light lines
 # above the structures/heatmap but below the source/monitor glyphs (zorder 4-5).
@@ -149,7 +150,7 @@ def field_outline_style(**overrides) -> dict:
         linewidth=STRUCTURE_EDGE_FIELD_LW,
         zorder=3,
         path_effects=[patheffects.withStroke(
-            linewidth=STRUCTURE_EDGE_FIELD_LW + 1.4,
+            linewidth=STRUCTURE_EDGE_FIELD_LW + STRUCTURE_EDGE_FIELD_HALO_PT,
             foreground=STRUCTURE_EDGE_FIELD_HALO)],
     )
     style.update(overrides)

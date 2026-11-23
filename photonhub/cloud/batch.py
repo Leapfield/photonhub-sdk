@@ -25,6 +25,7 @@ from .actions import _check_quote_grid
 from .client import HttpClient
 from .config import CloudError, get_config
 from ._defaults import resolve as resolve_defaults
+from ._spend_lock import SpendLocked, require_spend_unlocked
 from .run import (
     CloudJobTimeout,
     _check_cloud_device_support,
@@ -210,7 +211,11 @@ class Batch:
         exception is raised; entries already running are waited for first.
         A submit-time CloudError carries its accepted ``quote_usd`` because
         the service may have accepted a job before the response was lost.
+        While the environment variable ``PHOTONHUB_SPEND_LOCK`` is set, the
+        call raises :class:`~photonhub.cloud.CloudError` before its first
+        request, as in :func:`~photonhub.cloud.run`.
         """
+        require_spend_unlocked("ph.cloud.Batch.run")
         total_limit = (None if max_usd_total is None else
                        _spend_limit(max_usd_total, label="max_usd_total"))
         timeout = _poll_timeout(wait_timeout_s)
@@ -267,6 +272,13 @@ class Batch:
                     try:
                         response = http.submit_job(wires[name], name=name, device=device,
                                                    solver=solver, quote_id=quote.quote_id)
+                    except SpendLocked:
+                        # The lock appeared after this batch started. The
+                        # refusal is local and certain: nothing was sent, so
+                        # nothing stays reserved and no outcome is unknown.
+                        accepted_usd -= quote.usd
+                        submission_attempted = False
+                        raise
                     except CloudError as exc:
                         if exc.status_code is not None and 400 <= exc.status_code < 500:
                             accepted_usd -= quote.usd

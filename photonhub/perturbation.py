@@ -1,7 +1,7 @@
 """Index perturbations from an imported temperature or carrier-density map.
 
 The map is an input: a heat or device (TCAD) tool, or the user's own formula,
-computes it on a rectilinear grid in the user's frame. :func:`perturbed_medium`
+computes it on a rectilinear grid in the user's frame. :func:`mapped_medium`
 turns it into a custom :class:`~photonhub.Medium` whose permittivity (and,
 for free carriers, conductivity) is given at the map's nodes; the engine
 places the nodes by their coordinates and interpolates trilinearly at each
@@ -28,7 +28,7 @@ change. A fixed conductivity gives the same absorption at every wavelength
 roughly as lambda**2, so the two agree only near the fit's wavelength. So
 carrier maps need ``wavelength_um`` and refuse one outside 1.50 to 1.60 um.
 Only that argument is checked, not the band the simulation runs (see
-:func:`perturbed_medium`).
+:func:`mapped_medium`).
 
 Limits: CPU solver only (GPU solvers refuse custom media); subpixel smoothing
 is off for custom media, so interfaces are staircased, and a phase shift
@@ -53,7 +53,7 @@ __all__ = [
     "CarrierModel",
     "SpatialMap",
     "carrier_plasma",
-    "perturbed_medium",
+    "mapped_medium",
     "thermo_optic_index",
 ]
 
@@ -198,7 +198,7 @@ def _base_medium(base, wavelength_um: float) -> Medium:
         raise TypeError("base must be a ph.Medium or a ph.materials entry")
     if medium.pec or medium.is_dispersive or medium.permittivity_xyz is not None \
             or medium.permittivity_data is not None:
-        raise ValueError("perturbed_medium needs a non-dispersive, isotropic, non-PEC base medium "
+        raise ValueError("mapped_medium needs a non-dispersive, isotropic, non-PEC base medium "
                          "without its own permittivity data")
     return medium
 
@@ -216,11 +216,11 @@ def _engine_grid(maps):
     return tuple(coords), lambda v: np.tile(np.asarray(v, dtype=float), reps)
 
 
-def perturbed_medium(base, *, temperature: Optional[SpatialMap] = None, dn_dT: Optional[float] = None,
-                     reference_temperature_k: float = 300.0,
-                     electrons_cm3: Optional[SpatialMap] = None, holes_cm3: Optional[SpatialMap] = None,
-                     carrier_model: str = "nedeljkovic2011_1550",
-                     wavelength_um: Optional[float] = None) -> Medium:
+def mapped_medium(base, *, temperature: Optional[SpatialMap] = None, dn_dT: Optional[float] = None,
+                  reference_temperature_k: float = 300.0,
+                  electrons_cm3: Optional[SpatialMap] = None, holes_cm3: Optional[SpatialMap] = None,
+                  carrier_model: str = "nedeljkovic2011_1550",
+                  wavelength_um: Optional[float] = None) -> Medium:
     """A custom medium for ``base`` perturbed by an imported temperature map
     (kelvin, with ``dn_dT`` per kelvin) and/or excess carrier-density maps
     (cm^-3, silicon fits in :data:`CARRIER_MODELS`), on the maps' grid.
@@ -291,3 +291,23 @@ def perturbed_medium(base, *, temperature: Optional[SpatialMap] = None, dn_dT: O
                   permittivity_data=data)
 
 
+# --- deprecated alias (renamed after 0.1.7): removed in the release after
+# the one that first ships mapped_medium -------------------------------------
+_RENAMED = {"perturbed_medium": "mapped_medium"}
+
+
+def __getattr__(name):
+    replacement = _RENAMED.get(name)
+    if replacement is not None:
+        import warnings
+
+        from ._compat import caller_stacklevel
+
+        warnings.warn(
+            f"photonhub.perturbation.{name} was renamed to photonhub.perturbation."
+            f"{replacement}; the old alias will be removed in a future release.",
+            DeprecationWarning,
+            stacklevel=caller_stacklevel(),
+        )
+        return globals()[replacement]
+    raise AttributeError(f"module 'photonhub.perturbation' has no attribute {name!r}")

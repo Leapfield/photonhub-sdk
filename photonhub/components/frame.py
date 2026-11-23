@@ -580,12 +580,43 @@ def _parse_far_field(sim, records) -> Optional[dict]:
             if face[0] not in names:
                 raise ValueError(f"the far-field face {face[0]!r} is not in the document")
         freqs = [float(f) for f in rec["freqs_hz"]]
-        n = [float(v) for v in rec["n_medium"]]
-        if len(n) != len(freqs) or not all(math.isfinite(v) and v >= 1.0 for v in n):
-            raise ValueError(f"the far-field record {name!r} has a malformed n_medium")
+        if rec.get("stack") is not None:
+            # a closed box across planar layers: no one medium
+            if rec.get("n_medium") is not None:
+                raise ValueError(f"the far-field record {name!r} has a stack and an n_medium")
+            _check_far_field_stack(str(name), rec, freqs)
+        else:
+            n = [float(v) for v in rec["n_medium"]]
+            if len(n) != len(freqs) or not all(math.isfinite(v) and v >= 1.0 for v in n):
+                raise ValueError(f"the far-field record {name!r} has a malformed n_medium")
         _check_far_field_extras(sim, str(name), rec)
         out[str(name)] = json.loads(json.dumps(rec))
     return out
+
+
+def _check_far_field_stack(name: str, rec: dict, freqs: list) -> None:
+    """Validate the planar stack of a closed far-field box across layers:
+    its axis, increasing finite interfaces, and per layer one finite index
+    of at least 1 per frequency."""
+    stack = rec["stack"]
+    bad = ValueError(f"the far-field record {name!r} has a malformed stack")
+    if rec.get("kind") != "box" or rec.get("open") is not None or not isinstance(stack, dict):
+        raise bad
+    if stack.get("axis") not in ("x", "y", "z"):
+        raise bad
+    z = stack.get("interfaces_um")
+    rows = stack.get("n_medium")
+    if (not isinstance(z, list) or not z or not isinstance(rows, list)
+            or len(rows) != len(z) + 1):
+        raise bad
+    zs = [float(v) for v in z]
+    if not all(math.isfinite(v) for v in zs) or any(b <= a for a, b in zip(zs, zs[1:])):
+        raise bad
+    for row in rows:
+        if not isinstance(row, list) or len(row) != len(freqs):
+            raise bad
+        if not all(math.isfinite(float(v)) and float(v) >= 1.0 for v in row):
+            raise bad
 
 
 def _check_far_field_extras(sim, name: str, rec: dict) -> None:

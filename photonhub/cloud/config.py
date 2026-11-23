@@ -2,10 +2,14 @@
 
 ``configure(api_key=..., url=...)`` sets the active config; values fall back to
 ``$PHOTONHUB_API_KEY`` / ``$PHOTONHUB_URL``, mirroring ``find_solver``'s
-explicit→environment precedence. A missing required value is an error, not a
-silent default. ``CloudError`` is raised for config/transport/auth/result-transfer
-problems, distinct from ``SolverRunError``, which is reserved for a simulation
-actually failing, so the two are never confused.
+explicit→environment precedence, and then to the sign-in saved by
+``photonhub login``, whose service and key are used together. Environment
+variables always win, so CI keeps its scoped key. A key from the sign-in is
+minted again through a refresh when it expires or the service answers 401.
+A missing required value is an error, not a silent default. ``CloudError``
+is raised for config/transport/auth/result-transfer problems, distinct from
+``SolverRunError``, which is reserved for a simulation actually failing, so
+the two are never confused.
 """
 
 from __future__ import annotations
@@ -30,6 +34,11 @@ from ..bundle import (
 #: instead of dialing localhost and dying with a raw connection error.
 DEFAULT_URL = "http://localhost:8000"
 
+#: The PhotonHub service origin: the default of ``photonhub login`` and
+#: ``photonhub license``, and the API address shown with a key created on the
+#: Account page. ``configure()`` still never applies it to a bare API key.
+PRODUCTION_URL = "https://photonhub-beta-staging.web.app"
+
 
 class CloudError(RuntimeError):
     """A cloud client/transport/auth/result-transfer error, NOT a simulation
@@ -47,6 +56,11 @@ class CloudError(RuntimeError):
         self.job_id = job_id
 
 
+#: The poll cap when ``poll_backoff_max_s`` is left at None (and the interval
+#: is not longer).
+DEFAULT_POLL_BACKOFF_MAX_S = 5.0
+
+
 @dataclass
 class CloudConfig:
     url: str
@@ -54,8 +68,12 @@ class CloudConfig:
     #: cell would otherwise write the live key into committed output.
     api_key: str = field(repr=False)
     cache_dir: Path
+    #: A wait polls the job every ``poll_interval_s``, growing x1.5 per poll
+    #: up to ``poll_backoff_max_s``, so a finished job is noticed within about
+    #: that cap. Left at None the cap is 5 s, or the interval when that is
+    #: longer, so a longer interval alone needs no cap of its own.
     poll_interval_s: float = 2.0
-    poll_backoff_max_s: float = 15.0
+    poll_backoff_max_s: float | None = None
     request_timeout_s: float = 30.0
     allow_insecure_http: bool = False
     max_bundle_download_bytes: int = DEFAULT_MAX_COMPRESSED_BYTES
@@ -70,6 +88,9 @@ class CloudConfig:
         self.cache_dir = Path(self.cache_dir)
         self.poll_interval_s = _finite_seconds(
             self.poll_interval_s, "poll_interval_s", allow_zero=True)
+        if self.poll_backoff_max_s is None:
+            self.poll_backoff_max_s = max(DEFAULT_POLL_BACKOFF_MAX_S,
+                                          self.poll_interval_s)
         self.poll_backoff_max_s = _finite_seconds(
             self.poll_backoff_max_s, "poll_backoff_max_s", allow_zero=True)
         self.request_timeout_s = _finite_seconds(
@@ -175,17 +196,27 @@ def _default_cache_dir() -> Path:
 
 def configure(api_key: Optional[str] = None, url: Optional[str] = None, *,
               cache_dir=None, poll_interval_s: float = 2.0,
-              poll_backoff_max_s: float = 15.0,
+              poll_backoff_max_s: float | None = None,
               request_timeout_s: float = 30.0,
               allow_insecure_http: bool = False,
               max_bundle_download_bytes: int = DEFAULT_MAX_COMPRESSED_BYTES,
               max_bundle_extract_bytes: int = DEFAULT_MAX_EXPANDED_BYTES,
               max_bundle_members: int = DEFAULT_MAX_MEMBERS) -> CloudConfig:
-    """Set the active cloud configuration. Returns it for inspection."""
+    """Set the active cloud configuration. Returns it for inspection.
+
+    With no ``api_key`` and no ``$PHOTONHUB_API_KEY``, the sign-in saved by
+    ``photonhub login`` supplies both the key and the service URL. Its key is
+    never sent to another service: a different ``url`` or
+    ``$PHOTONHUB_URL`` is an error."""
     global _CONFIG
     key = api_key
+    signin_service = None
     if key is None and not (_NOTEBOOK_WORKER_MODE or _PRIVATE_DELIVERY_MODE):
         key = env("API_KEY")
+        if not key:
+            found = _signin_credentials(url if url is not None else env("URL"))
+            if found is not None:
+                signin_service, key = found
     if not key:
         if _NOTEBOOK_WORKER_MODE:
             raise CloudError(
@@ -195,9 +226,11 @@ def configure(api_key: Optional[str] = None, url: Optional[str] = None, *,
         if _PRIVATE_DELIVERY_MODE:
             raise CloudError("Workbench cloud configuration was not delivered; sign in again")
         raise CloudError(
-            "no API key: pass api_key= or set $PHOTONHUB_API_KEY "
-            "(create one with ph.cloud.create_api_key after signing in)")
+            "no API key: run `photonhub login`, or pass api_key= or set "
+            "$PHOTONHUB_API_KEY with a key from the Account page")
     base = url
+    if base is None and signin_service is not None:
+        base = signin_service
     if base is None:
         # An explicitly passed (even invalid) url= falls through to
         # CloudConfig's ValueError; only a genuinely *absent* URL raises here.
@@ -227,11 +260,35 @@ def configure(api_key: Optional[str] = None, url: Optional[str] = None, *,
         max_bundle_extract_bytes=max_bundle_extract_bytes,
         max_bundle_members=max_bundle_members,
     )
+    if signin_service is not None:
+        # The transport mints a new key through the sign-in after a 401.
+        _CONFIG._signin_service = signin_service
     return _CONFIG
 
 
+def _signin_credentials(expected_url: Optional[str]):
+    """``(service, key)`` from the saved sign-in, or None without one. With
+    no saved sign-in nothing is created or locked, so a read-only home still
+    gets the "no API key" error."""
+    from .. import _signin
+
+    try:
+        return _signin.cloud_credentials(expected_service=expected_url or None)
+    except _signin.SignInError as exc:
+        raise CloudError(str(exc)) from exc
+    except OSError as exc:
+        raise CloudError(f"The saved PhotonHub sign-in could not be used ({exc}).") from exc
+
+
+def _signed_in() -> bool:
+    from .. import _signin
+
+    return _signin._store_exists()
+
+
 def get_config() -> CloudConfig:
-    """The active config, building one from the environment on first use."""
+    """The active config, building one on first use from the environment or,
+    without ``$PHOTONHUB_API_KEY``, from the ``photonhub login`` sign-in."""
     if _CONFIG is not None:
         return _CONFIG
     if _NOTEBOOK_WORKER_MODE:
@@ -241,10 +298,10 @@ def get_config() -> CloudConfig:
             "key supplied explicitly in this cell.")
     if _PRIVATE_DELIVERY_MODE:
         raise CloudError("Workbench cloud configuration was not delivered; sign in again")
-    if env("API_KEY"):
+    if env("API_KEY") or _signed_in():
         return configure()
     raise CloudError(
-        "photonhub.cloud is not configured; call "
+        "photonhub.cloud is not configured; run `photonhub login`, call "
         "ph.cloud.configure(api_key=..., url=...) or set "
         "$PHOTONHUB_API_KEY + $PHOTONHUB_URL")
 

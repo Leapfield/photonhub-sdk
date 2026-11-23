@@ -400,6 +400,35 @@ def _select_frequency(da, freq_hz: float | None):
     return da.isel(f=i), float(f[i])
 
 
+# A graded mesh records its plane on cells of several sizes, but the scene stores a plane as ``nu`` samples
+# spread evenly from ``u0`` to ``u1`` (the viewer stretches one texture over that span). Written as recorded,
+# every sample away from the fine band lands in the wrong place: the field drifts off the guide it is in.
+_UNIFORM_REL_TOL = 1e-3        # spacings within this fraction of each other already are a uniform grid
+
+
+def _uniform_axis(coord: np.ndarray) -> np.ndarray | None:
+    """The evenly spaced axis a non-uniform ``coord`` is resampled onto, at its finest spacing over the same
+    span and to at most ``_MAX_RESAMPLE`` samples; ``None`` when ``coord`` already is evenly spaced, or is not
+    strictly increasing (a hand-built plane; it is drawn as given)."""
+    if coord.size < 3:
+        return None
+    d = np.diff(coord)
+    if float(d.min()) <= 0.0 or float(d.max() - d.min()) <= _UNIFORM_REL_TOL * float(d.min()):
+        return None
+    n = min(int(round((coord[-1] - coord[0]) / float(d.min()))) + 1, _MAX_RESAMPLE)
+    return np.linspace(coord[0], coord[-1], n)
+
+
+def _interp_axis(a: np.ndarray, coord: np.ndarray, target: np.ndarray, axis: int) -> np.ndarray:
+    """Linear interpolation of ``a`` along ``axis`` from the samples at ``coord`` to those at ``target``."""
+    j = np.clip(np.searchsorted(coord, target, side="right") - 1, 0, coord.size - 2)
+    w = (target - coord[j]) / (coord[j + 1] - coord[j])
+    shape = [1] * a.ndim
+    shape[axis] = target.size
+    w = w.reshape(shape)
+    return np.take(a, j, axis=axis) * (1.0 - w) + np.take(a, j + 1, axis=axis) * w
+
+
 def _box_average(a: np.ndarray, fv: int, fu: int) -> np.ndarray:
     if fv == 1 and fu == 1:
         return a
@@ -415,6 +444,7 @@ def _box_average(a: np.ndarray, fv: int, fu: int) -> np.ndarray:
 _PHASE_STEP_MAX_DEG = 90.0     # at most a quarter wave per sample: four samples per guided wavelength
 _MIN_AXIS_SAMPLES = 64         # an axis gives up samples to the other one no further than this
 _MAX_AXIS_SAMPLES = 1024       # and no axis grows past this: a texture every WebGL device takes
+_MAX_RESAMPLE = 2 * _MAX_AXIS_SAMPLES   # a graded axis is resampled to no more samples than this
 
 
 def _phase_step_deg(phasor: np.ndarray, amp: np.ndarray, axis: int) -> float:
@@ -678,6 +708,17 @@ def _plane(sim, da, *, freq_hz, dl3, lo, hi, origin, structures_z, max_samples: 
             v = np.concatenate([-v[::-1], v])
             amp = np.concatenate([amp[::-1, :], amp], axis=0)
             phasor = np.concatenate([sign * phasor[:, ::-1, :], phasor], axis=1)
+
+    # Onto an even grid first: the scene's u0/u1/nu say where every sample is (see _UNIFORM_REL_TOL).
+    target_u, target_v = _uniform_axis(u), _uniform_axis(v)
+    if target_u is not None:
+        amp = _interp_axis(amp, u, target_u, 1)
+        phasor = _interp_axis(phasor, u, target_u, 2)
+        u = target_u
+    if target_v is not None:
+        amp = _interp_axis(amp, v, target_v, 0)
+        phasor = _interp_axis(phasor, v, target_v, 1)
+        v = target_v
 
     # Downsample by box averaging so each axis has <= max_samples. Each axis is
     # capped on its own: a plane along a long device keeps its short axis at

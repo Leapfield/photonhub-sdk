@@ -568,8 +568,25 @@ class FarFieldMonitor(FrozenModel):
     near one). The box must then reach across each plane symmetrically, or
     start on it.
 
+    A closed box may cross planar layers: ``Box`` structures that span the
+    whole domain along two axes, absorbing layers included (a substrate
+    under a cladding, a film on a substrate). The build reads the stack
+    along their normal (every such layer in the domain, layers of one index
+    merged, each layer's index per frequency) and keeps it in the recipe;
+    ``far_field`` projects the box through the stack into both outer half
+    spaces. It refuses, naming the face or layer: a structure that is not
+    such a layer crossing a face; layers along two axes; a box face normal
+    to the layers within 2 cells of an interface, from either of its
+    samples; a layer the box cuts through thinner than 2 cells; an
+    interface inside the absorbing layers along the stack; a
+    lossy, anisotropic, custom or PEC layer; periodic, Bloch, PEC or PMC
+    boundaries along the layers; a symmetry plane normal to them; an open
+    box (``exclude``) across an interface. A box in one medium is compiled
+    as before, also beside such layers.
+
     Building the simulation refuses, naming the face: a face in a PML or
-    absorber layer, a face that crosses a structure or a medium boundary,
+    absorber layer, a face that crosses a structure or a medium boundary
+    (other than a closed box's planar layers),
     faces in different media, a medium the projection cannot use
     (anisotropic, custom, PEC or lossy), a box on a quasi-2-D axis, a box
     or a plane's extent that does not reach a symmetry plane or crosses it
@@ -627,10 +644,18 @@ class FarFieldMonitor(FrozenModel):
         since a decimated box face reads the power up to 17 % off with the
         source near a corner.
 
+        A closed box may reach across planar layers (a substrate, a film:
+        ``Box`` structures spanning the whole domain along two axes):
+        ``far_field`` then projects it through them into both half spaces,
+        which is the accurate way to read a source above a substrate (see
+        the class description).
+
         ``exclude`` leaves faces out, an open box: ``("-z",)`` drops the
         face whose outward normal is ``-z``, for instance where a substrate
         lies below the box (the faces kept must still sit in one medium, so
-        the open edge stays above the substrate). A face left out is neither
+        the open edge stays above the substrate, and the box is projected
+        into that one medium; a closed box across the substrate's top
+        reads both half spaces instead). A face left out is neither
         recorded nor checked. The faces kept still record one cell past the
         box on the open side too, and ``far_field`` ends them at the plane
         the face left out is declared on (the box's centre plus or minus half
@@ -687,7 +712,10 @@ class FarFieldMonitor(FrozenModel):
         (the two tapers meet in the middle). An open plane is a truncated
         surface: the field cut off at its edges radiates an edge ripple
         into the pattern, which the window trades for a smoother pattern
-        that underweights light leaving near the edges."""
+        that underweights light leaving near the edges. A plane in a
+        cladding over a substrate is projected as if the cladding filled
+        its half space; a closed :meth:`box` across the substrate's top
+        projects through the layers."""
         freqs = _monitor_freqs(wlens_um, freqs_hz, "FarFieldMonitor.plane")
         return cls(name=name, kind="plane", axis=axis, position_um=float(position_um),
                    direction=direction, freqs_hz=freqs, pts_per_wlen=pts_per_wlen,

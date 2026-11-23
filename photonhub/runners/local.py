@@ -240,13 +240,16 @@ def run_local(
             "pip installs the Python client only. Either run on the cloud "
             "instead (ph.cloud.run_quoted(sim, solver='<full commit>', "
             "max_usd=...) needs no local engine when it names the solver "
-            "build), or point this client at an engine: pass solver_path=, "
-            "set $PHOTONHUB_SOLVER, or put phsolver on PATH. Invited beta "
-            "participants receive a standalone headless solver archive "
-            "(https://leapfield.ai/docs/get-started/headless-solver/); the "
-            "copy inside the desktop app is locked to that app. Developers "
-            "with the source tree: "
-            "cmake -S engine -B build && cmake --build build"
+            "build), or point this client at an installed engine: pass "
+            "solver_path=, set $PHOTONHUB_SOLVER, record it with "
+            "`photonhub install-solver --archive <file> --sha256 <digest>` "
+            "or `photonhub link-solver <path>`, or put phsolver on PATH; "
+            "`photonhub which-solver` shows what this client finds. The "
+            "standalone headless solver archive ships for macOS 14 or later "
+            "on Apple Silicon and Linux x86-64, by invitation "
+            "(https://leapfield.ai/docs/get-started/headless-solver/). There "
+            "is no public signup. Request an invitation at "
+            "https://leapfield.ai/#request."
         )
 
     for report in sim.sources_in_boundary_layers():

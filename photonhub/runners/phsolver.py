@@ -42,7 +42,7 @@ _SOLVER_AUTHORIZATION_ENV = (
 )
 
 
-def _solver_subprocess_env() -> dict:
+def _solver_subprocess_env(solver: Optional[Path] = None) -> dict:
     """Copy the process environment without cloud credentials.
 
     The Workbench sidecar needs the account to make cloud API calls, but native
@@ -59,6 +59,10 @@ def _solver_subprocess_env() -> dict:
     for name in _SOLVER_AUTHORIZATION_ENV:
         if name in os.environ:
             scrubbed[name] = os.environ[name]
+    if not ("PHOTONHUB_LOCAL_LICENSE_FILE" in scrubbed or
+            "PHOTONHUB_LOCAL_LICENSE_INSTALLATION_ID" in scrubbed):
+        from ..local_license import solver_environment
+        scrubbed.update(solver_environment(solver))
     return scrubbed
 
 
@@ -358,9 +362,10 @@ def _checkout_git_shas(repo_root: Path) -> Tuple[str, ...]:
     return tuple(shas)
 
 
-def _solver_git_sha(solver: Path) -> Optional[str]:
-    """The ``git_sha`` a solver binary reports through ``info``, verbatim (a
-    ``-dirty`` suffix kept), or None when it does not answer with one."""
+def _solver_info(solver: Path) -> Optional[dict]:
+    """What a solver binary reports through ``info`` (its ``version`` and
+    ``git_sha`` among others), or None when it does not answer with a JSON
+    object."""
     try:
         info = subprocess.run(
             [str(solver), "info"],
@@ -370,10 +375,16 @@ def _solver_git_sha(solver: Path) -> Optional[str]:
             timeout=5,
             env=_solver_subprocess_env(),
         )
-        sha = json.loads(info.stdout).get("git_sha")
-    except (OSError, ValueError, AttributeError, subprocess.SubprocessError,
-            json.JSONDecodeError):
+        data = json.loads(info.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError, json.JSONDecodeError):
         return None
+    return data if isinstance(data, dict) else None
+
+
+def _solver_git_sha(solver: Path) -> Optional[str]:
+    """The ``git_sha`` a solver binary reports through ``info``, verbatim (a
+    ``-dirty`` suffix kept), or None when it does not answer with one."""
+    sha = (_solver_info(solver) or {}).get("git_sha")
     return str(sha) if sha else None
 
 
@@ -543,9 +554,17 @@ def run_phsolver(cmd: list, *, on_event: EventCb = None,
     "solver lies" guard: a clean exit with unreadable outputs is still a
     failure).
     """
+    from ..local_license import LicenseError, prepare_for_run
+    if cmd and len(cmd) > 1 and cmd[1] == "run":
+        try:
+            # Signed in with no usable license for this solver version: activate
+            # first, so the run is not refused for a license it could have had.
+            prepare_for_run(Path(cmd[0]))
+        except LicenseError as exc:
+            raise SolverRunError(f"The local solver license is not usable for this run: {exc}") from exc
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        env=_solver_subprocess_env(),
+        env=_solver_subprocess_env(Path(cmd[0])),
         **_process_group_popen_kwargs(),
     )
     process_tree = _ProcessTreeOwner(proc)

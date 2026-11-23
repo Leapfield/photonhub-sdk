@@ -370,6 +370,9 @@ def build_release_manifest(
         },
         "artifacts": artifact_records,
     }
+    if solver_info.get("local_license_required") is True:
+        manifest["solver"]["local_license_required"] = True
+        manifest["solver"]["local_license_trust_anchors"] = solver_info.get("local_license_trust_anchors")
     manifest["build"]["build_id"] = _build_id(manifest)
     validate_release_manifest(manifest)
     return manifest
@@ -432,11 +435,15 @@ def validate_release_manifest(manifest: Any, *, require_promoted: bool = False) 
     openmp = _text(build["openmp_runtime"], "build.openmp_runtime")
 
     solver = _object(root["solver"], "solver")
-    _exact_keys(solver, {
+    solver_keys = {
         "relative_path", "name", "version", "git_sha", "schema_major", "gpu",
         "workbench_authorization_required", "sha256", "capabilities",
         "capabilities_sha256",
-    }, "solver")
+    }
+    if "local_license_required" in solver:
+        solver_keys.add("local_license_required")
+        solver_keys.add("local_license_trust_anchors")
+    _exact_keys(solver, solver_keys, "solver")
     solver_path = _relative_path(solver["relative_path"], "solver.relative_path")
     if solver["name"] != "phsolver":
         raise ReleaseManifestError("solver.name must be 'phsolver'")
@@ -446,10 +453,23 @@ def validate_release_manifest(manifest: Any, *, require_promoted: bool = False) 
         raise ReleaseManifestError("solver.schema_major must be a positive integer")
     if solver["gpu"] is not False:
         raise ReleaseManifestError("the desktop beta must bundle a CPU-only solver")
-    if solver["workbench_authorization_required"] is not True:
+    licensed = solver.get("local_license_required") is True
+    if "local_license_required" in solver and not licensed:
+        raise ReleaseManifestError("solver.local_license_required must be true when present")
+    if not licensed and solver["workbench_authorization_required"] is not True:
         raise ReleaseManifestError(
-            "the desktop beta solver must require Workbench launch authorization"
+            "the desktop beta solver must require local licensing or Workbench launch authorization"
         )
+    if licensed and solver["workbench_authorization_required"] is not False:
+        raise ReleaseManifestError("the licensed solver must allow independent diagnostics")
+    if licensed:
+        anchors = solver["local_license_trust_anchors"]
+        if (not isinstance(anchors, list) or not anchors or len(anchors) > 20
+                or any(not isinstance(anchor, str)
+                       or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}:[0-9a-f]{64}", anchor)
+                       for anchor in anchors)
+                or len(set(anchors)) != len(anchors)):
+            raise ReleaseManifestError("solver license trust anchors are invalid")
     _sha(solver["sha256"], "solver.sha256")
     capabilities = _object(solver["capabilities"], "solver.capabilities")
     expected_capabilities_hash = hashlib.sha256(canonical_json_bytes(capabilities)).hexdigest()
@@ -620,6 +640,8 @@ def promote_release_manifest(
         raise ReleaseManifestError(
             "only an immutable candidate release manifest may be promoted"
         )
+    if manifest["solver"].get("local_license_required") is not True:
+        raise ReleaseManifestError("promotion requires a solver with local license enforcement")
     if not _FULL_GIT_SHA.fullmatch(source_git_sha):
         raise ReleaseManifestError(
             "promotion requires an exact lowercase 40-character source Git SHA"
@@ -816,10 +838,21 @@ def desktop_release_schema() -> dict[str, Any]:
                     "version": text, "git_sha": text,
                     "schema_major": {"type": "integer", "minimum": 1},
                     "gpu": {"const": False},
-                    "workbench_authorization_required": {"const": True},
+                    "workbench_authorization_required": {"type": "boolean"},
+                    "local_license_required": {"const": True},
+                    "local_license_trust_anchors": {"type": "array", "minItems": 1,
+                        "maxItems": 20, "uniqueItems": True,
+                        "items": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,64}:[0-9a-f]{64}$"}},
                     "sha256": digest,
                     "capabilities": {"type": "object"}, "capabilities_sha256": digest,
                 },
+                "oneOf": [
+                    {"properties": {"workbench_authorization_required": {"const": True}},
+                     "not": {"anyOf": [{"required": ["local_license_required"]},
+                                      {"required": ["local_license_trust_anchors"]}]}},
+                    {"required": ["local_license_required", "local_license_trust_anchors"],
+                     "properties": {"workbench_authorization_required": {"const": False}}},
+                ],
             },
             "sidecar": {
                 "type": "object", "additionalProperties": False,

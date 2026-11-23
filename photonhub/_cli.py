@@ -157,6 +157,104 @@ def _uninstall(args) -> int:
     return 0
 
 
+def _default_license_service() -> str:
+    """The service of the last activation, else of the sign-in, else the
+    production service."""
+    from . import _signin, local_license
+    try:
+        return local_license.service_url()
+    except local_license.LicenseError:
+        pass
+    return _signin.signed_in_service() or _signin.default_service()
+
+
+def _license(args) -> int:
+    from . import local_license
+    from .runners.phsolver import find_solver
+    try:
+        solver = find_solver()
+        if solver is None:
+            raise local_license.LicenseError("Install the local solver first.")
+        if args.license_action == "status":
+            result = local_license.status(solver)
+            from datetime import datetime, timezone
+            expiry = datetime.fromtimestamp(result["expires_at"], timezone.utc).isoformat()
+            print(f"Local solver license valid until {expiry} (installation {result['installation_id']}).")
+            from ._signin import plan_text
+            # Only the plan recorded for this license's service and account.
+            plan = local_license.saved_entitlement(_default_license_service(),
+                                                   account_id=result.get("account_id"))
+            print(f"Local CPU: {plan_text(plan)}.")
+        else:
+            service = args.service or _default_license_service()
+            token, from_sign_in = local_license.credential_with_source(service)
+            if args.license_action == "deactivate":
+                local_license.deactivate(service, token)
+                local_license.forget_credential(service)
+                print("Local solver installation deactivated.")
+            else:
+                # A license from a credential other than the sign-in's
+                # belongs to no sign-in: a logout with none saved keeps it.
+                result = local_license.activate(solver, service, token,
+                                                renew=args.license_action == "renew",
+                                                explicit=not from_sign_in)
+                if args.remember and from_sign_in:
+                    # The sign-in renews this license on its own and revokes
+                    # its credential at logout; a remembered copy would outlive
+                    # it and make the sign-in's license look explicit.
+                    print("Not remembered: this is the sign-in's own credential, and the sign-in renews "
+                          "this license on its own.")
+                elif args.remember:
+                    local_license.remember_credential(service, token)
+                print("Local solver license activated." if args.license_action == "activate"
+                      else "Local solver license renewed.")
+                from ._signin import plan_text
+                print(f"Local CPU: {plan_text((result or {}).get('entitlement'))}.")
+        return 0
+    except (local_license.LicenseError, OSError) as exc:
+        print(f"photonhub license: {exc}", file=sys.stderr)
+        return 1
+
+
+def _login(args) -> int:
+    from . import _signin, local_license
+    try:
+        result = _signin.login(args.service, open_browser=not args.no_browser)
+    except _signin.SignInCancelled as exc:
+        print(f"\n{exc}", file=sys.stderr)
+        return 130
+    except (_signin.SignInError, local_license.LicenseError, OSError) as exc:
+        print(f"photonhub login: {exc}", file=sys.stderr)
+        return 1
+    print("")
+    for line in result["lines"]:
+        print(line)
+    for line in result["warnings"]:
+        print(f"photonhub login: {line}", file=sys.stderr)
+    return 0
+
+
+def _logout(args) -> int:
+    from . import _signin, local_license
+    try:
+        return 0 if _signin.logout(local=args.local) else 1
+    except _signin.SignInCancelled as exc:
+        print(f"\n{exc}", file=sys.stderr)
+        return 130
+    except (_signin.SignInError, local_license.LicenseError, OSError) as exc:
+        print(f"photonhub logout: {exc}", file=sys.stderr)
+        return 1
+
+
+def _whoami(args) -> int:
+    from . import _signin
+    try:
+        return 0 if _signin.whoami() else 1
+    except (_signin.SignInError, OSError) as exc:
+        print(f"photonhub whoami: {exc}", file=sys.stderr)
+        return 1
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="photonhub",
@@ -199,6 +297,55 @@ def main(argv=None) -> int:
     forget = subcommands.add_parser(
         "uninstall-solver", help="forget the recorded solver, leaving the files")
     forget.set_defaults(func=_uninstall)
+
+    login = subcommands.add_parser(
+        "login", help="sign in through your browser, for cloud and local runs",
+        description="Show a short code to approve in a browser on any device. "
+                    "The sign-in is saved for this computer, so ph.cloud and "
+                    "local runs need no key, and the local solver's license "
+                    "renews itself.",
+        epilog="PHOTONHUB_API_KEY and PHOTONHUB_URL, when set, still take "
+               "priority over the sign-in, so CI and clusters keep using a "
+               "scoped key.")
+    login.add_argument("--service", help="the PhotonHub service origin, when "
+                                         "not the production service")
+    login.add_argument("--no-browser", action="store_true",
+                       help="only print the address and code; open no browser")
+    login.set_defaults(func=_login)
+
+    logout = subcommands.add_parser(
+        "logout", help="end this computer's sign-in and revoke its credentials",
+        description="Remove this computer's local solver license, unless "
+                    "Workbench is still signed in, and the saved sign-in; then "
+                    "free this computer's installation, revoke the sign-in's "
+                    "cloud key and local solver credential and sign out on the "
+                    "service. This computer is signed out first, so it is "
+                    "signed out even when the service cannot be reached or the "
+                    "command is stopped: run `photonhub logout` again later to "
+                    "finish the sign-out there.")
+    logout.add_argument("--local", action="store_true",
+                        help="sign out on this computer only, contacting no "
+                             "service, and forget unfinished sign-outs; the "
+                             "sign-in stays valid on the service until it "
+                             "expires, and this computer's installation is not "
+                             "freed")
+    logout.set_defaults(func=_logout)
+
+    whoami = subcommands.add_parser(
+        "whoami", help="show the saved sign-in and the local solver license",
+        description="Read the saved sign-in and this computer's license "
+                    "without contacting the service or starting a run.")
+    whoami.set_defaults(func=_whoami)
+
+    license_parser = subcommands.add_parser("license", help="manage the local solver's offline license")
+    actions = license_parser.add_subparsers(dest="license_action", required=True)
+    for name in ("activate", "renew", "status", "deactivate"):
+        action = actions.add_parser(name)
+        if name != "status":
+            action.add_argument("--service", help="PhotonHub licensing service HTTPS origin; defaults to "
+                                                  "the last one used, then the production service")
+            action.add_argument("--remember", action="store_true", help="save credential in the operating-system keyring for automatic renewal")
+        action.set_defaults(func=_license)
 
     args = parser.parse_args(argv)
     if not getattr(args, "func", None):

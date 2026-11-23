@@ -70,14 +70,20 @@ def labelled(ff) -> xr.Dataset:
         raise ValueError(f"FarField.shape {ff.shape} does not hold its {n_dir} points")
     full = (nf,) + gshape
 
-    n = np.broadcast_to(np.asarray(ff.n_medium, dtype=np.float64), (nf,))
     with np.errstate(divide="ignore"):
         wlen = C0 / f * 1e6
     coords: Dict[str, object] = {
         "f": ("f", f, {"units": "Hz", "long_name": "frequency"}),
         "wlen_um": ("f", wlen, {"units": "um", "long_name": "vacuum wavelength"}),
-        "n_medium": ("f", np.array(n), {"long_name": "index of the medium projected into"}),
     }
+    if np.ndim(ff.n_medium) == 2:
+        # through planar layers: each point reads its own half space's index
+        coords["n_medium"] = (("f",) + dims, _frozen(np.asarray(ff.n_medium, dtype=np.float64),
+                                                     full),
+                              {"long_name": "index of the half space each direction lies in"})
+    else:
+        n = np.broadcast_to(np.asarray(ff.n_medium, dtype=np.float64), (nf,))
+        coords["n_medium"] = ("f", np.array(n), {"long_name": "index of the medium projected into"})
     angle_attrs = {"units": "rad"}
     theta = np.asarray(ff.theta, dtype=np.float64)
     phi = np.asarray(ff.phi, dtype=np.float64)
@@ -149,6 +155,8 @@ def labelled(ff) -> xr.Dataset:
         attrs["origin_um"] = [float(v) for v in ff.origin_um]
     if ff.incident_e_v_per_m is not None:
         attrs["incident_e_v_per_m"] = float(ff.incident_e_v_per_m)
+    if ff.incident_n_medium is not None:
+        attrs["incident_n_medium"] = float(ff.incident_n_medium)
     if ff.phase_origin_um is not None:
         attrs["phase_origin_um"] = [float(v) for v in ff.phase_origin_um]
     return xr.Dataset(data_vars, coords=coords, attrs=attrs)
@@ -213,7 +221,13 @@ def _real(v, what: str) -> float:
 
 
 def impedance(ff) -> xr.DataArray:
-    """``eta = eta0 / n_medium`` over ``f``."""
+    """``eta = eta0 / n_medium`` over ``f`` (over ``f`` and the grid's dims
+    for a projection through planar layers, each point its half space's)."""
+    if np.ndim(ff.n_medium) == 2:
+        nf = np.size(ff.freqs_hz)
+        gshape = (int(np.size(ff.theta)),) if ff.shape is None else tuple(ff.shape)
+        n = np.asarray(ff.n_medium, dtype=np.float64).reshape((nf,) + gshape)
+        return xr.DataArray(ETA0 / n, dims=("f",) + grid_dims(ff))
     n = np.broadcast_to(np.asarray(ff.n_medium, dtype=np.float64), (np.size(ff.freqs_hz),))
     return xr.DataArray(ETA0 / n, dims="f")
 
@@ -263,20 +277,31 @@ def ludwig3_vectors(r_hat: np.ndarray, boresight: np.ndarray, reference: np.ndar
     return co, cross
 
 
-def incident_amplitude(data) -> Optional[float]:
-    """The amplitude (V/m) of the plane wave a run driven by one TF/SF box
-    launches: the box's declared ``amplitude``, which a run whose simulation
-    is known multiplies back into its fields. ``None`` for anything else (a
-    plain mapping of arrays, a result whose simulation is unknown, several
-    sources or another kind)."""
+def incident_wave(data) -> Tuple[Optional[float], Optional[float]]:
+    """``(amplitude, index)`` of the plane wave a run driven by one TF/SF
+    box launches: the box's declared ``amplitude`` (V/m), which a run whose
+    simulation is known multiplies back into its fields, and the index of
+    the medium the wave travels in, the simulation's background (the solver
+    launches it in the background's permittivity and refuses a structure
+    across a face of the box, so the box always sits in it). ``(None,
+    None)`` for anything else (a plain mapping of arrays, a result whose
+    simulation is unknown, several sources or another kind); the index is
+    ``None`` when the simulation names no background."""
     known = getattr(data, "_known_simulation", None)
     if not callable(known):
-        return None
+        return None, None
     try:
         sim = known()
     except (AttributeError, OSError, ValueError):
-        return None
+        return None, None
     sources = tuple(getattr(sim, "sources", None) or ())
     if len(sources) != 1 or getattr(sources[0], "type", None) != "tfsf_box":
-        return None
-    return abs(float(sources[0].amplitude))
+        return None, None
+    eps = getattr(getattr(sim, "background", None), "permittivity", None)
+    try:
+        index = float(np.sqrt(float(eps))) if eps is not None else None
+    except (TypeError, ValueError):
+        index = None
+    if index is not None and not (np.isfinite(index) and index >= 1.0):
+        index = None
+    return abs(float(sources[0].amplitude)), index

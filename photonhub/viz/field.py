@@ -277,6 +277,7 @@ def _plot_field_on(ax, data, da, monitor, field, x, y, z, values, used_val,
     before = set(ax.get_children())
     origin = geom.frame_origin(sim) if sim is not None else (0.0, 0.0, 0.0)
     drew_structure = False
+    outlines = None
     if structures:
         if sim is None:
             if not _NO_GEOMETRY_NOTED["flag"]:
@@ -287,8 +288,9 @@ def _plot_field_on(ax, data, da, monitor, field, x, y, z, values, used_val,
                 _NO_GEOMETRY_NOTED["flag"] = True
         elif slice_axis is not None:
             value_c = slice_val - origin[geom.axis_index(slice_axis)]
-            drew_structure = _draw_outlines(ax, sim, slice_axis, value_c,
-                                            mirror_h, mirror_v)
+            outlines = _draw_outlines(ax, sim, slice_axis, value_c,
+                                      mirror_h, mirror_v)
+            drew_structure = outlines is not None
     drew_symmetry = False
     if slice_axis is not None and (mirror_h or mirror_v):
         drew_symmetry = _style.draw_symmetry_planes(ax, sim, slice_axis,
@@ -331,6 +333,8 @@ def _plot_field_on(ax, data, da, monitor, field, x, y, z, values, used_val,
                                else "best"))
     if owns_figure:
         _style.size_figure_for_plane(ax, h_hi - h_lo, v_hi - v_lo)
+    if outlines is not None:
+        _fit_outlines(ax, *outlines)
     return ax
 
 
@@ -488,8 +492,7 @@ def _slice_axis_value(da, x, y, z, h_letter, v_letter, values):
 _MAX_OUTLINE_LEVELS = 8
 
 
-def _draw_outlines(ax, sim, axis, value, mirror_h=False,
-                   mirror_v=False) -> bool:
+def _draw_outlines(ax, sim, axis, value, mirror_h=False, mirror_v=False):
     """Outline the MATERIAL BOUNDARY on the cut plane, as a contour of the
     same ε sample :func:`plot_index` draws.
 
@@ -503,15 +506,19 @@ def _draw_outlines(ax, sim, axis, value, mirror_h=False,
     White on a soft dark halo, not the ε views' near-black: the field maps are
     dark where the device usually sits ("magma" is black at zero, "RdBu_r"
     deep blue), so a dark outline vanishes into exactly the background it is
-    meant to separate the material from."""
+    meant to separate the material from.
+
+    Returns ``(contours, runs_um)`` for :func:`_fit_outlines`, the
+    contour sets drawn and the material features along each in-plane
+    axis (:func:`_feature_runs_um`), or ``None`` when nothing was drawn."""
     from .eps import axis_cell_centers_um, sample_eps_plane
 
     levels = _material_levels(sim)
     if not levels:
-        return False
+        return None
     realized = sim._realized_um()
     if not (0.0 <= value <= realized[geom.axis_index(axis)]):
-        return False
+        return None
 
     # Follow what the run rasterizes: on a smoothed scene the average
     # places the boundary inside the cell that straddles it, so the contour
@@ -522,7 +529,7 @@ def _draw_outlines(ax, sim, axis, value, mirror_h=False,
     v_centers = axis_cell_centers_um(v_nodes)
     style = _style.field_outline_style()
 
-    drew = False
+    drawn = []
     for sign_h, sign_v in _style.mirror_copies(mirror_h, mirror_v):
         hc, block = ((h_centers, eps) if sign_h == 1
                      else (-h_centers[::-1], eps[:, ::-1]))
@@ -533,8 +540,108 @@ def _draw_outlines(ax, sim, axis, value, mirror_h=False,
                               linewidths=style["linewidth"],
                               zorder=style["zorder"])
         contours.set_path_effects(style["path_effects"])
-        drew = True
-    return drew
+        drawn.append(contours)
+    if not drawn:
+        return None
+    # The features are measured on the hard sample: on the smoothed one a
+    # cell that straddles a silicon/air edge reads as the oxide between them
+    # in a three-material scene, and every edge would count as a feature one
+    # cell wide.
+    hard = (sample_eps_plane(sim, axis, value, subpixel=False)[2]
+            if sim.subpixel else eps)
+    return drawn, _feature_runs_um(h_nodes, v_nodes, hard, levels)
+
+
+# A device is often small against the plane it sits in: a coupler's 0.5 µm
+# guides and 0.2 µm gap across a 44 µm plane are a few points wide on the
+# page, and the full outline (a white line on a dark halo, 2.5 pt across)
+# drawn on both edges of a guide covers the field it is meant to frame. Each
+# edge's stroke takes at most this share of the narrowest feature, thinning
+# the line and the halo together, down to a hairline with no halo.
+_OUTLINE_SHARE = 0.2
+_OUTLINE_MIN_LW = 0.4          # points: the thinnest line still drawn
+_OUTLINE_MIN_HALO = 0.3        # points of halo past the line: less is dropped
+_FEATURE_QUANTILE = 0.1        # length-weighted share of runs counted narrow
+
+
+def _feature_runs_um(h_nodes, v_nodes, eps, levels):
+    """The material features on the cut, one ``(widths, rows)`` pair per
+    in-plane axis: the width in µm of every run of one material between two
+    interfaces along each row (then each column) of the ε sample, and the
+    thickness in µm of the row it lies in. Runs that reach the plane's edge
+    are left out; their width is the frame's, not the device's."""
+    region = np.digitize(eps, levels)
+    out = []
+    for rows, nodes, across in ((region, np.asarray(h_nodes, dtype=float),
+                                 np.diff(np.asarray(v_nodes, dtype=float))),
+                                (region.T, np.asarray(v_nodes, dtype=float),
+                                 np.diff(np.asarray(h_nodes, dtype=float)))):
+        widths, thick = [np.empty(0)], [np.empty(0)]
+        for row, t in zip(rows, across):
+            cuts = np.flatnonzero(row[1:] != row[:-1]) + 1
+            if cuts.size >= 2:
+                widths.append(nodes[cuts[1:]] - nodes[cuts[:-1]])
+                thick.append(np.full(cuts.size - 1, t))
+        out.append((np.concatenate(widths), np.concatenate(thick)))
+    return tuple(out)
+
+
+def _narrow_width_pt(runs_um, pt_per_um):
+    """The narrowest feature as drawn, in points: the low quantile
+    ``_FEATURE_QUANTILE`` of the runs along both axes, each at its own axis's
+    scale. A run counts by the thickness of its row as drawn, not by its own
+    length, so the long stretches of cladding between features do not decide
+    it; a coupler gap that runs along half the device counts and the few rows
+    that graze the crest of a bend do not. ``None`` when the cut has no
+    feature."""
+    k_h, k_v = pt_per_um
+    (w_h, t_h), (w_v, t_v) = runs_um
+    width = np.concatenate([w_h * k_h, w_v * k_v])
+    if width.size == 0:
+        return None
+    weight = np.concatenate([t_h * k_v, t_v * k_h])
+    order = np.argsort(width)
+    cum = np.cumsum(weight[order])
+    return float(width[order][np.searchsorted(cum, _FEATURE_QUANTILE * cum[-1])])
+
+
+def _fit_outlines(ax, contours, runs_um) -> None:
+    """Thin the material outline to the features it frames, as they land on
+    the page: see ``_OUTLINE_SHARE``. Run once the Axes has its final size;
+    the legend's swatch follows, so the key still matches the picture. The
+    width is set in points for the figure as it is then: an Axes the caller
+    later resizes keeps it."""
+    from matplotlib import patheffects
+
+    ax.apply_aspect()
+    to_pt = 72.0 / ax.figure.dpi
+    origin = ax.transData.transform((0.0, 0.0))
+    per_um = np.abs(ax.transData.transform((1.0, 1.0)) - origin) * to_pt
+    narrow = _narrow_width_pt(runs_um, per_um)
+    if narrow is None:
+        return
+    full = _style.STRUCTURE_EDGE_FIELD_LW + _style.STRUCTURE_EDGE_FIELD_HALO_PT
+    scale = min(1.0, _OUTLINE_SHARE * narrow / full)
+    if scale >= 1.0:
+        return
+    lw = max(_style.STRUCTURE_EDGE_FIELD_LW * scale, _OUTLINE_MIN_LW)
+    halo = _style.STRUCTURE_EDGE_FIELD_HALO_PT * scale
+    effects = ([patheffects.withStroke(linewidth=lw + halo,
+                                       foreground=_style.STRUCTURE_EDGE_FIELD_HALO)]
+               if halo >= _OUTLINE_MIN_HALO else [patheffects.Normal()])
+    for c in contours:
+        c.set_linewidth(lw)
+        c.set_path_effects(effects)
+    # The swatch sits on the legend's light box, where a white line needs its
+    # halo to be seen at all: it takes the line's new width and keeps a halo.
+    legend = ax.get_legend()
+    if legend is not None:
+        for line in legend.get_lines():
+            if line.get_label() == "material":
+                line.set_linewidth(lw)
+                line.set_path_effects([patheffects.withStroke(
+                    linewidth=lw + max(halo, 1.0),
+                    foreground=_style.STRUCTURE_EDGE_FIELD_HALO)])
 
 
 def _material_levels(sim):

@@ -31,6 +31,12 @@ closing node, the mesher's lines as the solver realizes them):
   axis a face starts on the plane (node 0), and the box face on the far side
   is not recorded (``far_field`` reads it as the mirror image of the near
   one). The recipe keeps the planes.
+* A closed box whose recorded faces reach an interface of planar layers
+  (``Box`` structures spanning the whole domain along two axes) is
+  compiled across the stack: its faces are recorded as any box's, every
+  cell they record must hold the stack's medium, and the recipe keeps the
+  stack (its axis, interfaces and each layer's index per frequency) in
+  place of one medium, which ``far_field`` projects through.
 """
 
 from __future__ import annotations
@@ -147,6 +153,9 @@ class _Face:
         self.name = far_field_face_name(mon.name, axis, sign)
         self.stride = {a: 1 for a in _AXES}
         self.n: Optional[np.ndarray] = None
+        #: a box face: the box's grid lines per axis, ``(lo, hi)`` base nodes
+        #: (along a mirrored axis ``lo`` is the symmetry plane, node 0)
+        self.box_nodes: Optional[Dict[str, Tuple[int, int]]] = None
 
     @property
     def where(self) -> str:
@@ -286,6 +295,8 @@ def _faces(sim, mon: FarFieldMonitor, q) -> List[_Face]:
                 if sign < 0 and sym[ia]:
                     continue                   # the mirror image of the plus face
                 faces.append(_Face(mon, a, sign, kp, spans, box=True))
+        for face in faces:
+            face.box_nodes = {a: (lo[a], hi[a]) for a in _AXES}
         return faces
     a = mon.axis
     ia = _AXES.index(a)
@@ -406,6 +417,592 @@ def _fmt(n) -> str:
     if arr.size and np.all(arr == arr[0]):
         return f"{float(arr[0]):.6g}"
     return f"{float(arr.min()):.6g}..{float(arr.max()):.6g}"
+
+
+# --- planar layers ------------------------------------------------------------
+#
+# Planar layers are Box structures that span the whole domain along two axes
+# (a substrate, a cladding, a film). A closed box whose faces cross their
+# interfaces is compiled across the stack and far_field projects it through
+# the stack into both outer half spaces; so is a closed box that sits in one
+# of the layers, when the stack can be read. The interfaces come from the
+# layers' bounds alone: the media are checked only for a stack the
+# projection will use, and the whole scene is sampled along the stack, so a
+# structure that is not a layer where the stack claims one is found. An
+# open box and a plane are compiled as before.
+
+class _Stack:
+    """The planar stack a closed box is projected through: its axis (index),
+    the interfaces (um, the corner frame, increasing), each layer's index per
+    frequency (``n[layer]``, from the ``-axis`` side up), the structures
+    that make the layers (indices into ``sim.structures``), whether the
+    box's surface crosses an interface, and the projected frequencies."""
+
+    def __init__(self, axis: int, interfaces: List[float], n: List[np.ndarray],
+                 structures: frozenset, crossed: bool = True, freqs=()):
+        self.axis, self.interfaces, self.n = axis, interfaces, n
+        self.structures, self.crossed = structures, crossed
+        self.freqs = np.asarray(freqs, dtype=np.float64)
+
+    def layer_of(self, z: float) -> int:
+        return int(np.searchsorted(np.asarray(self.interfaces), float(z), side="right"))
+
+
+class _StackProblem(ValueError):
+    """What keeps a projection through planar layers from reading the stack
+    (``why``, a phrase without the monitor's name)."""
+
+    def __init__(self, why: str):
+        super().__init__(why)
+        self.why = why
+
+
+def _slab_axes(sim, q) -> Dict[int, List[int]]:
+    """Per axis index, the structures (indices, in list order) that are planar
+    layers normal to it: a ``Box`` that spans the whole domain, absorbing
+    layers included, along the two other axes."""
+    from .structures import Box
+
+    out: Dict[int, List[int]] = {}
+    for i, st in enumerate(sim.structures):
+        if not isinstance(st.geometry, Box):
+            continue
+        b = geometry_bounds_um(st.geometry)
+        spans = []
+        for a in range(3):
+            qa = q[_AXES[a]]
+            tol = 1e-9 * max(1.0, abs(float(qa[-1])))
+            spans.append(b[a][0] <= float(qa[0]) + tol and b[a][1] >= float(qa[-1]) - tol)
+        for a in range(3):
+            if all(spans[t] for t in range(3) if t != a):
+                out.setdefault(a, []).append(i)
+    return out
+
+
+def _tagged(sim, keep=None):
+    """A view of ``sim`` painted with each structure's list index plus one in
+    place of its permittivity (the background 0), restricted to ``keep``."""
+    return SimpleNamespace(
+        background=SimpleNamespace(permittivity=0.0),
+        structures=[SimpleNamespace(geometry=s.geometry,
+                                    medium=SimpleNamespace(permittivity=float(i + 1),
+                                                           permittivity_data=None))
+                    for i, s in enumerate(sim.structures) if keep is None or i in keep])
+
+
+def _layer_owners(sim, ia: int, idx: List[int], q) -> Optional[List[list]]:
+    """The layers ``idx`` make along axis ``ia``, from their bounds alone:
+    ``[[lo, hi, owner], ...]`` over the whole domain (``owner`` the structure
+    index on top there, -1 the background), neighbours of one medium merged;
+    None when no interface lies inside the domain. Reads no medium."""
+    from ..viz import _geometry as _geom
+    from ..viz.eps import eps_at_points
+
+    a = _AXES[ia]
+    qa = q[a]
+    tol = 1e-9 * max(1.0, abs(float(qa[-1])))
+    cuts = set()
+    for i in idx:
+        lo, hi = geometry_bounds_um(sim.structures[i].geometry)[ia]
+        for z in (lo, hi):
+            if float(qa[0]) + tol < z < float(qa[-1]) - tol:
+                cuts.add(float(z))
+    if not cuts:
+        return None
+    edges = [float(qa[0])] + sorted(cuts) + [float(qa[-1])]
+    view = _tagged(sim, set(idx))
+    h, v = _geom.in_plane_axes(a)
+    hh = np.array([[0.5 * float(q[h][0] + q[h][-1])]])
+    vv = np.array([[0.5 * float(q[v][0] + q[v][-1])]])
+
+    def medium(owner):
+        return sim.background if owner < 0 else sim.structures[owner].medium
+
+    layers: List[list] = []
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        owner = int(eps_at_points(view, a, hh, vv, 0.5 * (lo + hi))[0, 0]) - 1
+        if layers and medium(layers[-1][2]) == medium(owner):
+            layers[-1][1] = hi
+        else:
+            layers.append([lo, hi, owner])
+    return layers if len(layers) >= 2 else None
+
+
+def _layer_name(sim, ia: int, lo: float, hi: float, owner: int, q) -> str:
+    """How a message names a layer: its extent and what makes it."""
+    a = _AXES[ia]
+    qa = q[a]
+    what = "the background" if owner < 0 else _structure_label(sim, owner)
+    if lo <= float(qa[0]):
+        return f"the planar layer below {a} = {_user(sim, ia, hi):.6g} um ({what})"
+    if hi >= float(qa[-1]):
+        return f"the planar layer above {a} = {_user(sim, ia, lo):.6g} um ({what})"
+    return (f"the planar layer at {a} = {_user(sim, ia, lo):.6g} .. {_user(sim, ia, hi):.6g} "
+            f"um ({what})")
+
+
+def _layer_indices(sim, ia: int, layers: List[list], idx: List[int], q,
+                   freqs: np.ndarray) -> List[np.ndarray]:
+    """Each layer's index per frequency; :class:`_StackProblem` for a layer
+    the projection cannot use (anisotropic, custom, PEC, lossy, Re eps <= 0,
+    index below 1), naming it."""
+    from ..analysis.diffraction import _infer_n_medium, _plane_media
+    from ..analysis.near_field import _LOSS_TANGENT_MAX, _loss_tangent, _unsupported_medium
+    from ..viz import _geometry as _geom
+
+    a = _AXES[ia]
+    view = SimpleNamespace(background=sim.background,
+                           structures=[sim.structures[i] for i in idx])
+    h, v = _geom.in_plane_axes(a)
+    point = (np.array([[0.5 * float(q[h][0] + q[h][-1])]]),
+             np.array([[0.5 * float(q[v][0] + q[v][-1])]]))
+    out = []
+    for lo, hi, owner in layers:
+        mid = 0.5 * (lo + hi)
+        where = _layer_name(sim, ia, lo, hi, owner, q)
+        for m in _plane_media(view, a, mid, point):
+            if m is None:
+                continue
+            why = _unsupported_medium(m)
+            if why:
+                raise _StackProblem(f"{where} is {why}, and a far-field projection through "
+                                    "planar layers needs isotropic dielectric layers")
+            tan_d = _loss_tangent(m, freqs)
+            if tan_d > _LOSS_TANGENT_MAX:
+                raise _StackProblem(
+                    f"{where} is lossy (Im eps / Re eps up to {tan_d:.3g}, above "
+                    f"{_LOSS_TANGENT_MAX:g}); the projection through planar layers needs "
+                    "lossless layers")
+        try:
+            n_s, _ = _infer_n_medium(view, a, mid, freqs, wording="far_field", points=point)
+        except ValueError as exc:
+            raise _StackProblem(f"{where}: {exc}") from None
+        if not np.all(n_s >= 1.0):
+            raise _StackProblem(f"{where} has an index below 1; far_field projects "
+                                "through dielectric layers of index >= 1")
+        out.append(np.asarray(n_s, dtype=np.float64))
+    return out
+
+
+def _span(faces: Sequence[_Face], q, ia: int) -> Tuple[float, float]:
+    """The box's recorded extent along axis ``ia`` (um): its faces reach a
+    cell past its surface."""
+    return (min(face.region(q)[0][ia] for face in faces),
+            max(face.region(q)[1][ia] for face in faces))
+
+
+def _surface_span(faces: Sequence[_Face], q, ia: int) -> Tuple[float, float]:
+    """The box's surface along axis ``ia`` (um), between its grid lines (the
+    bounds the projection integrates over). Whether the box crosses an
+    interface is judged on it: an interface that only the recorded overhang
+    reaches lies outside the box, which then sits in one layer."""
+    a = _AXES[ia]
+    lo, hi = faces[0].box_nodes[a]
+    return float(q[a][lo]), float(q[a][hi])
+
+
+def _crossing(interfaces, span) -> List[float]:
+    lo, hi = span
+    tol = 1e-9 * max(1.0, abs(hi))
+    return [z for z in interfaces if lo - tol <= z <= hi + tol]
+
+
+def _planar_stack(sim, mon: FarFieldMonitor, faces: Sequence[_Face], q,
+                  freqs: np.ndarray) -> Tuple[Optional[_Stack], Optional[str]]:
+    """``(stack, note)`` for a box: the planar stack it is projected through
+    (None: one medium, as before) and, for a closed box in one medium beside
+    layers it cannot be projected through, the one warning that says so.
+
+    A box whose faces cross an interface must be read through the stack:
+    whatever keeps the stack from being read is refused, naming it. A closed
+    box in one of the layers is projected through the stack when it can be
+    read and into its own medium otherwise, with the warning. An open box,
+    and a box with no layer around it, are compiled as before."""
+    who = _who(mon)
+    found = {}
+    for ia, idx in _slab_axes(sim, q).items():
+        layers = _layer_owners(sim, ia, idx, q)
+        if layers is not None:
+            found[ia] = (idx, layers)
+    if not found:
+        return None, None
+    crossing = [ia for ia, (_idx, layers) in found.items()
+                if _crossing([lay[0] for lay in layers[1:]], _surface_span(faces, q, ia))]
+    if crossing:
+        ia = crossing[0]
+        a = _AXES[ia]
+        idx, layers = found[ia]
+        crossed = _crossing([lay[0] for lay in layers[1:]], _surface_span(faces, q, ia))
+        span = ", ".join(f"{a} = {_user(sim, ia, z):.6g} um" for z in crossed)
+        if mon.exclude:
+            raise ValueError(
+                f"{who}: the box, open on {', '.join(mon.exclude)}, reaches the interface of the "
+                f"planar layers at {span}. An open box projects into one medium, so its faces "
+                "must stay clear of the interface; a closed box (exclude nothing) may cross it "
+                "and projects through the layers")
+        if len(found) > 1:
+            raise ValueError(
+                f"{who}: the box crosses planar layers normal to {a}, and there are planar "
+                f"layers along {' and '.join(sorted(_AXES[t] for t in found))}; a projection "
+                "through planar layers needs them all normal to one axis")
+        try:
+            stack = _read_stack(sim, ia, idx, layers, faces, q, freqs)
+        except _StackProblem as exc:
+            raise ValueError(f"{who}: {exc.why}") from None
+        if stack is None:
+            return None, None
+        if not stack.crossed:                 # its interfaces merged away
+            return _in_one_layer(sim, who, faces, q, stack)
+        # a structure across a face is named as such before the scene's
+        # sampling finds it outside the box
+        _check_faces_in_stack(sim, who, faces, q, stack)
+        try:
+            _check_scene(sim, stack, faces, q)
+        except _StackProblem as exc:
+            raise ValueError(f"{who}: {exc.why}") from None
+        return stack, None
+    if mon.kind != "box" or mon.exclude:
+        return None, None
+    if len(found) > 1:
+        return None, (_IN_LAYER_LEAD.format(who=who) + "there are planar layers along "
+                      + " and ".join(sorted(_AXES[t] for t in found))
+                      + ", and a projection through planar layers needs them all normal to "
+                        "one axis" + _IN_LAYER_TAIL)
+    (ia, (idx, layers)), = found.items()
+    try:
+        stack = _read_stack(sim, ia, idx, layers, faces, q, freqs)
+    except _StackProblem as exc:
+        return None, _IN_LAYER_LEAD.format(who=who) + exc.why + _IN_LAYER_TAIL
+    if stack is None:
+        return None, None
+    return _in_one_layer(sim, who, faces, q, stack)
+
+
+#: The one warning of a closed box in one layer that is projected into its
+#: own medium because its stack cannot be read.
+_IN_LAYER_LEAD = ("{who}: the box sits in one medium beside planar layers (Box structures "
+                  "that span the domain along two axes), but ")
+_IN_LAYER_TAIL = ("; the box is projected into its own medium as if that filled all space, "
+                  "which ignores the layers: their reflections and the half space beyond them "
+                  "are not in the far field")
+
+
+def _in_one_layer(sim, who: str, faces: Sequence[_Face], q, stack: _Stack
+                  ) -> Tuple[Optional[_Stack], Optional[str]]:
+    """``(stack, note)`` for a closed box in one layer of ``stack``: through
+    the stack, with a warning for a face near an interface; or, when the
+    scene outside the box is not the stack's, into its own medium with the
+    warning that says so."""
+    try:
+        _check_scene(sim, stack, faces, q)
+    except _StackProblem as exc:
+        return None, _IN_LAYER_LEAD.format(who=who) + exc.why + _IN_LAYER_TAIL
+    return stack, _near_interface_note(sim, who, faces, q, stack)
+
+
+def projects_through_layers(sim, name: str, rec) -> bool:
+    """Whether this SDK compiles the closed box of the recipe ``rec`` (one
+    recorded with one medium, no stack) in ``sim`` through planar layers:
+    an earlier SDK projected a box in one layer into its own medium, and
+    such a result reloaded here still carries that recipe. The build's own
+    decision (:func:`_projection_medium`) answers it, so a recipe this SDK
+    wrote never does: it holds the stack exactly when the answer is yes.
+    Only a closed box is asked: an open box and a plane project into one
+    medium either way."""
+    if rec.get("kind") != "box" or rec.get("exclude") or rec.get("stack") is not None:
+        return False
+    if not getattr(sim, "structures", None):
+        return False
+    import warnings
+
+    try:
+        freqs = tuple(float(f) for f in rec["freqs_hz"])
+        mon = FarFieldMonitor.box(name, center_um=tuple(float(v) for v in rec["center_um"]),
+                                  size_um=tuple(float(v) for v in rec["size_um"]),
+                                  freqs_hz=freqs)
+        q = _lines(sim)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            stack, _note, _n = _projection_medium(sim, mon, _faces(sim, mon, q), q,
+                                                  np.asarray(freqs, dtype=np.float64))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
+    return stack is not None
+
+
+def _check_scene(sim, stack: _Stack, faces: Sequence[_Face], q) -> None:
+    """:class:`_StackProblem` naming a structure that is not a layer where
+    the stack claims one, outside the box (:func:`_scene_mismatch`)."""
+    bad = _scene_mismatch(sim, stack, faces, q)
+    if bad is not None:
+        owner, point = bad
+        raise _StackProblem(
+            f"{_structure_label(sim, owner)} is not a planar layer (a Box spanning the whole "
+            "domain along the two other axes), yet it fills part of the stack outside the box "
+            f"(at {_point_label(sim, point)}) with another medium; the projection through the "
+            "layers would read the layers' medium there instead")
+
+
+def _read_stack(sim, ia: int, idx: List[int], layers: List[list], faces: Sequence[_Face], q,
+                freqs: np.ndarray) -> Optional[_Stack]:
+    """The stack along axis ``ia`` the projection reads, or None when the
+    layers all have one index at the projected frequencies; raises
+    :class:`_StackProblem` for what keeps it from being read: a layer the
+    projection cannot use, a symmetry plane normal to the layers, closed
+    boundaries along them and an interface inside the absorbing layers. The
+    scene outside the box is checked apart (:func:`_check_scene`)."""
+    a = _AXES[ia]
+    n = _layer_indices(sim, ia, layers, idx, q, freqs)
+    merged: List[list] = []
+    for (lo, hi, owner), n_s in zip(layers, n):
+        if merged and np.allclose(n_s, merged[-1][3], rtol=1e-12, atol=0.0):
+            merged[-1][1] = hi
+        else:
+            merged.append([lo, hi, owner, n_s])
+    if len(merged) < 2:
+        return None
+    interfaces = [float(lay[0]) for lay in merged[1:]]
+    if _symmetry(sim)[ia]:
+        raise _StackProblem(
+            f"the run has a symmetry plane normal to {a}, the axis of the planar layers, and "
+            "the stack is not symmetric about it (drop the symmetry plane along "
+            f"{a})")
+    for t in range(3):
+        if t == ia:
+            continue
+        kind = getattr(sim.boundaries, _AXES[t])
+        if kind not in ("pml", "absorber"):
+            raise _StackProblem(
+                f"the boundaries along {_AXES[t]} are {kind!r}, and the projection through "
+                f"planar layers normal to {a} needs open (PML or absorber) boundaries along "
+                f"{_AXES[t]}, where the layers run out of the domain")
+    open_lo, open_hi, kind = sim._nonabsorbing_bounds_um(ia)
+    tol = 1e-9 * max(1.0, abs(open_hi))
+    for z in interfaces:
+        if z < open_lo - tol or z > open_hi + tol:
+            raise _StackProblem(
+                f"the planar layers have an interface at {a} = {_user(sim, ia, z):.6g} um, "
+                f"inside the { {'pml': 'PML'}.get(kind, kind)} layers along {a} ({a} = "
+                f"{_user(sim, ia, open_lo):.6g} .. {_user(sim, ia, open_hi):.6g} um is outside "
+                "them); the projection reads each outer half space as the medium at the "
+                "domain's ends (end the layer outside the absorbing layers, or carry it "
+                "through them)")
+    return _Stack(ia, interfaces, [lay[3] for lay in merged], frozenset(idx),
+                  crossed=bool(_crossing(interfaces, _surface_span(faces, q, ia))),
+                  freqs=freqs)
+
+
+def _medium_key(m, freqs: np.ndarray):
+    """What medium ``m`` (a structure's, or the background) is at the
+    projected frequencies, for comparing two of them: its complex
+    permittivity per frequency, or the medium itself where that does not
+    describe it (PEC, anisotropic, custom)."""
+    from ..analysis.near_field import _complex_eps, _unsupported_medium
+
+    if not hasattr(m, "all_lorentz_poles"):                    # the background
+        return np.full(freqs.size, complex(float(m.permittivity)))
+    if _unsupported_medium(m):
+        return m
+    return np.array([_complex_eps(m, float(f)) for f in freqs])
+
+
+def _same_medium(a, b) -> bool:
+    if isinstance(a, np.ndarray) and isinstance(b, np.ndarray):
+        return bool(np.allclose(a, b, rtol=1e-9, atol=0.0))
+    if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
+        return False
+    return a == b
+
+
+class _Media:
+    """Each owner's medium key (structure index, -1 the background), read
+    once."""
+
+    def __init__(self, sim, freqs: np.ndarray):
+        self.sim, self.freqs, self.keys = sim, freqs, {}
+
+    def __call__(self, owner: int):
+        if owner not in self.keys:
+            m = self.sim.background if owner < 0 else self.sim.structures[owner].medium
+            self.keys[owner] = _medium_key(m, self.freqs)
+        return self.keys[owner]
+
+    def differ(self, got: np.ndarray, want: np.ndarray) -> np.ndarray:
+        """Where the full scene's owners ``got`` (tags) hold another medium
+        than the layers' ``want``."""
+        out = np.zeros(got.shape, dtype=bool)
+        for k in np.flatnonzero(got != want):
+            out.flat[k] = not _same_medium(self(int(got.flat[k]) - 1),
+                                           self(int(want.flat[k]) - 1))
+        return out
+
+
+def _scene_mismatch(sim, stack: _Stack, faces: Sequence[_Face], q
+                    ) -> Optional[Tuple[int, List[float]]]:
+    """The first structure that is not one of the stack's layers and holds,
+    outside the box, a point where the medium differs from the stack's:
+    ``(structure index, point)``, or None. The whole scene is sampled along
+    the stack axis, out to the absorbing layers, five points across each
+    layer, in columns at the box's centre, on a ring two cells outside its
+    faces and on a 5 x 5 grid over the domain's interior; and each such
+    structure on its own bounding box (clipped to the interior), a 3 x 3
+    grid of columns at three heights in each layer it reaches. Inside the
+    box anything may sit; a structure of a layer's own medium is no
+    mismatch."""
+    from ..viz import _geometry as _geom
+    from ..viz.eps import eps_at_points
+
+    ia = stack.axis
+    a = _AXES[ia]
+    h, v = _geom.in_plane_axes(a)
+    ih, iv = _AXES.index(h), _AXES.index(v)
+    full, layers = _tagged(sim), _tagged(sim, stack.structures)
+    media = _Media(sim, stack.freqs)
+    box_lo = [min(face.region(q)[0][t] for face in faces) for t in range(3)]
+    box_hi = [max(face.region(q)[1][t] for face in faces) for t in range(3)]
+    open_ = [sim._nonabsorbing_bounds_um(t)[:2] for t in range(3)]
+    pts = []
+    for x in np.linspace(open_[ih][0], open_[ih][1], 7)[1:-1]:
+        for y in np.linspace(open_[iv][0], open_[iv][1], 7)[1:-1]:
+            pts.append((x, y))
+    pts.append((0.5 * (box_lo[ih] + box_hi[ih]), 0.5 * (box_lo[iv] + box_hi[iv])))
+    dh = float(np.max(np.diff(q[h])))
+    dv = float(np.max(np.diff(q[v])))
+    rh = (max(box_lo[ih] - 2 * dh, open_[ih][0]), min(box_hi[ih] + 2 * dh, open_[ih][1]))
+    rv = (max(box_lo[iv] - 2 * dv, open_[iv][0]), min(box_hi[iv] + 2 * dv, open_[iv][1]))
+    nh = max(3, int(np.ceil((rh[1] - rh[0]) / (2 * dh))) + 1)
+    nv = max(3, int(np.ceil((rv[1] - rv[0]) / (2 * dv))) + 1)
+    for x in np.linspace(rh[0], rh[1], nh):
+        pts += [(x, rv[0]), (x, rv[1])]
+    for y in np.linspace(rv[0], rv[1], nv):
+        pts += [(rh[0], y), (rh[1], y)]
+    edges = ([open_[ia][0]] + [z for z in stack.interfaces if open_[ia][0] < z < open_[ia][1]]
+             + [open_[ia][1]])
+    zs = [lo + f * (hi - lo) for lo, hi in zip(edges[:-1], edges[1:])
+          for f in (0.1, 0.3, 0.5, 0.7, 0.9)]
+    checks = [(np.asarray(pts, dtype=np.float64), zs)]
+    for i, st in enumerate(sim.structures):
+        if i in stack.structures:
+            continue
+        try:
+            b = geometry_bounds_um(st.geometry)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        lo = [max(float(b[t][0]), open_[t][0]) for t in range(3)]
+        hi = [min(float(b[t][1]), open_[t][1]) for t in range(3)]
+        if any(hi[t] < lo[t] for t in range(3)):
+            continue
+        frac = (0.1, 0.5, 0.9)
+        cols = [(lo[ih] + fx * (hi[ih] - lo[ih]), lo[iv] + fy * (hi[iv] - lo[iv]))
+                for fx in frac for fy in frac]
+        heights = []
+        for z0, z1 in zip(edges[:-1], edges[1:]):
+            l, u = max(z0, lo[ia]), min(z1, hi[ia])
+            if u >= l:
+                heights += [l + f * (u - l) for f in frac]
+        checks.append((np.asarray(cols, dtype=np.float64), heights))
+    for cols, heights in checks:
+        for z in heights:
+            inside = ((box_lo[ia] <= z <= box_hi[ia])
+                      & (cols[:, 0] >= box_lo[ih]) & (cols[:, 0] <= box_hi[ih])
+                      & (cols[:, 1] >= box_lo[iv]) & (cols[:, 1] <= box_hi[iv]))
+            keep = cols[~inside]
+            if not keep.size:
+                continue
+            hh, vv = keep[:, 0][None, :], keep[:, 1][None, :]
+            got = eps_at_points(full, a, hh, vv, z)[0]
+            want = eps_at_points(layers, a, hh, vv, z)[0]
+            bad = np.flatnonzero(media.differ(got, want))
+            if bad.size:
+                k = int(bad[0])
+                point = [0.0, 0.0, 0.0]
+                point[ih], point[iv], point[ia] = float(keep[k, 0]), float(keep[k, 1]), float(z)
+                return int(got[k]) - 1, point
+    return None
+
+
+def _near_interface_note(sim, who: str, faces: Sequence[_Face], q,
+                         stack: _Stack) -> Optional[str]:
+    """For a box in one layer: a warning when a face normal to the layers
+    lies within :data:`NEAR_CELLS` cells of an interface outside it (the
+    readout's error grows next to an interface, where a crossing box is
+    refused)."""
+    try:
+        _check_faces_in_stack(sim, who, faces, q, stack, owners=False)
+    except ValueError as exc:
+        return str(exc).replace("must keep at least that far from every interface. Move the face",
+                                "is read less accurately there. Move the face")
+    return None
+
+
+def _check_faces_in_stack(sim, who: str, faces: Sequence[_Face], q, stack: _Stack,
+                          owners: bool = True) -> None:
+    """Every cell a face records holds the stack's medium (no structure of
+    another medium than the layers' crosses it; ``owners``), each layer the
+    box's surface cuts through holds two cells, and a face normal to the
+    stack keeps :data:`NEAR_CELLS` cells from every interface, from both of
+    its samples."""
+    from ..viz import _geometry as _geom
+    from ..viz.eps import eps_at_points
+
+    full, layers = _tagged(sim), _tagged(sim, stack.structures)
+    media = _Media(sim, stack.freqs)
+    a = _AXES[stack.axis]
+    # each layer the box's surface cuts through holds two cells, so
+    # every component has samples in it to integrate from
+    qa = q[a]
+    centres = 0.5 * (qa[:-1] + qa[1:])
+    lo, hi = _surface_span(faces, q, stack.axis)
+    edges = [-math.inf] + list(stack.interfaces) + [math.inf]
+    for j in range(1, len(edges) - 2):
+        z0, z1 = edges[j], edges[j + 1]
+        if z1 <= lo or z0 >= hi:
+            continue
+        cells = int(np.count_nonzero((centres > z0) & (centres < z1)))
+        if cells < NEAR_CELLS:
+            raise ValueError(
+                f"{who}: the box crosses the planar layer at {a} = "
+                f"{_user(sim, stack.axis, z0):.6g} .. {_user(sim, stack.axis, z1):.6g} um, which "
+                f"holds {cells} cell(s) of the grid along {a}; the faces across it need at least "
+                f"{NEAR_CELLS} to integrate the field inside it. Refine the mesh there")
+    for face in faces:
+        if owners:
+            h, v = _geom.in_plane_axes(face.axis)
+            centres = {}
+            for t in (h, v):
+                i0, i1 = face.node_span(t)
+                nodes = q[t][i0:i1 + 2]
+                centres[t] = 0.5 * (nodes[:-1] + nodes[1:])
+            HH, VV = np.meshgrid(centres[h], centres[v])
+            for cell in (face.k, face.k + 1):
+                pos = 0.5 * float(q[face.axis][cell] + q[face.axis][cell + 1])
+                got = eps_at_points(full, face.axis, HH, VV, pos)
+                want = eps_at_points(layers, face.axis, HH, VV, pos)
+                bad = media.differ(got, want)
+                if np.any(bad):
+                    owner = int(got[bad][0]) - 1
+                    raise ValueError(
+                        f"{who}: {face.where} crosses {_structure_label(sim, owner)}, which is "
+                        f"not one of the planar layers normal to {a} the box straddles (a Box "
+                        "spanning the whole domain along the two other axes). Move the surface "
+                        "clear of it")
+        if face.axis != a:
+            continue
+        for node in (face.k, face.k + 1):
+            s = float(qa[node])
+            for z in stack.interfaces:
+                far = qa[min(node + NEAR_CELLS, qa.size - 1)] if z >= s else \
+                    qa[max(node - NEAR_CELLS, 0)]
+                tol = 1e-6 * float(qa[node + 1] - qa[node])
+                near = (z < float(far) - tol) if z >= s else (z > float(far) + tol)
+                if near:
+                    raise ValueError(
+                        f"{who}: {face.where} records the plane {a} = "
+                        f"{_user(sim, stack.axis, s):.6g} um, {abs(z - s):.3g} um from the "
+                        f"interface of the planar layers at {a} = "
+                        f"{_user(sim, stack.axis, z):.6g} um, within {NEAR_CELLS} cells; a face "
+                        "normal to the layers must keep at least that far from every interface. "
+                        "Move the face")
 
 
 def _stride(face: _Face, q, wlen_um: float) -> None:
@@ -551,13 +1148,18 @@ def _box_gap(lo1, hi1, lo2, hi2) -> float:
     return float(math.sqrt(sum(max(0.0, lo2[a] - hi1[a], lo1[a] - hi2[a]) ** 2 for a in range(3))))
 
 
-def _advice(sim, faces: Sequence[_Face], q, wlen_um: float, sources) -> List[str]:
-    """The build warnings of one far-field surface (messages)."""
+def _advice(sim, faces: Sequence[_Face], q, wlen_um: float, sources,
+            skip: frozenset = frozenset()) -> List[str]:
+    """The build warnings of one far-field surface (messages). The
+    structures ``skip`` (the planar layers a box across a stack projects
+    through) are background, not structures near a face."""
     mon = faces[0].mon
     who = _who(mon)
     out: List[str] = []
     bounds = []
     for i, st in enumerate(sim.structures):
+        if i in skip:
+            continue
         try:
             b = geometry_bounds_um(st.geometry)
         except (TypeError, ValueError, AttributeError):
@@ -687,9 +1289,62 @@ def far_field_advice(sim, surfaces) -> Tuple[str, ...]:
     q = _lines(sim)
     sources = _source_regions(sim, q)
     advice: List[str] = []
-    for faces, wl_max in surfaces:
-        advice.extend(_advice(sim, faces, q, wl_max, sources))
+    for faces, wl_max, *rest in surfaces:
+        if len(rest) > 1 and rest[1]:
+            advice.append(rest[1])
+        advice.extend(_advice(sim, faces, q, wl_max, sources,
+                              rest[0] if rest else frozenset()))
     return tuple(dict.fromkeys(advice))
+
+
+def _projection_medium(sim, mon: FarFieldMonitor, faces: Sequence[_Face], q,
+                       freqs: np.ndarray
+                       ) -> Tuple[Optional[_Stack], Optional[str], Optional[np.ndarray]]:
+    """``(stack, note, n_f)``: what a far-field surface projects into, the
+    one decision the build and the reload check
+    (:func:`projects_through_layers`) share. A closed box across or in
+    planar layers projects through ``stack`` (``n_f`` None); any other box
+    or plane, and a box in one layer whose stack cannot be read or whose
+    faces sit in another medium than its layer, into its one medium
+    ``n_f`` (per frequency), with the build's ``note`` where that ignores
+    layers. Sets each face's ``n`` for the one-medium case; raises
+    ``ValueError`` for what is refused."""
+    who = _who(mon)
+    # a closed box across or beside planar layers projects through them;
+    # any other box or plane sits in one medium
+    stack, note = (_planar_stack(sim, mon, faces, q, freqs) if mon.kind == "box"
+                   else (None, None))
+    n_f = None
+    if stack is None or not stack.crossed:
+        n_by_face = []
+        for face in faces:
+            _check_layers(sim, face, q)
+            face.n = _sample_medium(sim, face, q, freqs)
+            n_by_face.append(face.n)
+        if any(not np.allclose(n, n_by_face[0], rtol=1e-9, atol=0.0)
+               for n in n_by_face[1:]):
+            listing = "; ".join(f"{f.where}: index {_fmt(f.n)}" for f in faces)
+            raise ValueError(
+                f"{who}: the faces sit in different media ({listing}). A box across an "
+                "interface projects through it only when the interface belongs to planar "
+                "layers (Box structures that span the whole domain along the two other "
+                "axes); otherwise enclose the source in one medium")
+        n_f = n_by_face[0]
+        if stack is not None:
+            layer = stack.n[stack.layer_of(0.5 * sum(_surface_span(faces, q, stack.axis)))]
+            if not np.allclose(n_f, layer, rtol=1e-9, atol=0.0):
+                note = (f"{who}: the box sits in a medium of index {_fmt(n_f)}, not in the "
+                        f"planar layer around it (index {_fmt(layer)}); it is projected "
+                        "into its own medium as if that filled all space, which ignores "
+                        "the layers: their reflections and the half space beyond them are "
+                        "not in the far field")
+                stack = None
+    if stack is not None:
+        if stack.crossed:
+            for face in faces:
+                _check_layers(sim, face, q)
+        n_f = None
+    return stack, note, n_f
 
 
 def compile_far_field_monitors(sim) -> Tuple[tuple, Dict[str, dict], list]:
@@ -726,21 +1381,21 @@ def compile_far_field_monitors(sim) -> Tuple[tuple, Dict[str, dict], list]:
         freqs = np.asarray(m.freqs_hz, dtype=np.float64)
         faces = _faces(sim, m, q)
         faces = [f for f in faces if _side(f.axis, f.sign) not in m.exclude]
-        n_by_face = []
-        for face in faces:
-            _check_layers(sim, face, q)
-            face.n = _sample_medium(sim, face, q, freqs)
-            n_by_face.append(face.n)
-        if any(not np.allclose(n, n_by_face[0], rtol=1e-9, atol=0.0) for n in n_by_face[1:]):
-            listing = "; ".join(f"{f.where}: index {_fmt(f.n)}" for f in faces)
-            raise ValueError(
-                f"{who}: the faces sit in different media ({listing}). A box that straddles "
-                "an interface radiates into a layered space, which needs the layered "
-                "Green's function; enclose the source in one medium")
-        n_f = n_by_face[0]
+        stack, note, n_f = _projection_medium(sim, m, faces, q, freqs)
+        n_min = n_f
+        if stack is not None:
+            a = stack.axis
+            lo = min(face.region(q)[0][a] for face in faces)
+            hi = max(face.region(q)[1][a] for face in faces)
+            spanned = range(stack.layer_of(lo), stack.layer_of(hi) + 1)
+            n_min = np.min(np.stack([stack.n[j] for j in spanned]), axis=0)
+            for face in faces:
+                if _AXES.index(face.axis) == a:
+                    face.n = stack.n[stack.layer_of(face.region(q)[0][a])]
         # the medium wavelength: the shortest sets a plane's stride, the
-        # longest every distance the warnings judge
-        wl = _C0 / (freqs * n_f) * 1e6
+        # longest every distance the warnings judge (across planar layers,
+        # the lowest index among the layers the box spans)
+        wl = _C0 / (freqs * n_min) * 1e6
         for face in faces:
             _stride(face, q, float(np.min(wl)))
         for face in faces:
@@ -750,9 +1405,10 @@ def compile_far_field_monitors(sim) -> Tuple[tuple, Dict[str, dict], list]:
             taken[face.name.lower()] = face.name
         taken[m.name.lower()] = m.name
         out.extend(face.monitor(q) for face in faces)
-        surfaces.append((faces, float(np.max(wl))))
+        surfaces.append((faces, float(np.max(wl)),
+                         stack.structures if stack is not None else frozenset(), note))
         window = _window_extent(sim, m, sym) if m.kind == "plane" and m.window else None
-        recipes[m.name] = recipe(m, faces, n_f, symmetry=sym, window=window)
+        recipes[m.name] = recipe(m, faces, n_f, symmetry=sym, window=window, stack=stack)
     return tuple(out), recipes, surfaces
 
 
@@ -785,8 +1441,8 @@ def _window_extent(sim, mon: FarFieldMonitor, sym) -> List[list]:
     return out
 
 
-def recipe(mon: FarFieldMonitor, faces: Sequence[_Face], n_f: np.ndarray, *,
-           symmetry=(0, 0, 0), window=None) -> dict:
+def recipe(mon: FarFieldMonitor, faces: Sequence[_Face], n_f: Optional[np.ndarray], *,
+           symmetry=(0, 0, 0), window=None, stack: Optional[_Stack] = None) -> dict:
     """The client-state record of one far-field surface (JSON-ready):
     ``far_field`` reads its faces and medium; the geometry is in the wire
     frame, as declared. Only when they apply: ``symmetry``, the run's
@@ -794,11 +1450,24 @@ def recipe(mon: FarFieldMonitor, faces: Sequence[_Face], n_f: np.ndarray, *,
     ``exclude`` and ``open`` (``[axis, outward sign, plane_um]``, the
     declared plane of each face left out), where ``far_field`` cuts an open
     box's kept faces; ``window`` (``[axis, fraction, lo_um, hi_um]`` per
-    in-plane axis), the plane's edge window over its declared extent."""
+    in-plane axis), the plane's edge window over its declared extent;
+    ``stack`` (``{"axis", "interfaces_um", "n_medium"}``, the interfaces in
+    the wire frame and each layer's index per frequency from the ``-axis``
+    side up) for a closed box projected through planar layers, whose
+    ``n_medium`` is then ``None``. An SDK that does not know the stack (0.1.7
+    and earlier) does not refuse such a result: it warns and restores none
+    of the run's client state (the user frame, declared ports, the symmetry
+    fold and the far-field recipes alike), finds the box's faces by their
+    names, and projects them into vacuum, ignoring the layers."""
     out = {"kind": mon.kind,
            "faces": [[f.name, f.axis, float(f.sign)] for f in faces],
            "freqs_hz": [float(f) for f in mon.freqs_hz],
-           "n_medium": [float(v) for v in np.atleast_1d(n_f)]}
+           "n_medium": (None if n_f is None
+                        else [float(v) for v in np.atleast_1d(n_f)])}
+    if stack is not None:
+        out["stack"] = {"axis": _AXES[stack.axis],
+                        "interfaces_um": [float(z) for z in stack.interfaces],
+                        "n_medium": [[float(v) for v in np.atleast_1d(n)] for n in stack.n]}
     if mon.kind == "box":
         out["center_um"] = [float(v) for v in mon.center_um]
         out["size_um"] = [float(v) for v in mon.size_um]

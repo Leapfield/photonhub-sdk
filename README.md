@@ -1,9 +1,21 @@
 # photonhub
 
-Python client for the PhotonHub FDTD solver. The pydantic models in
+The Apache-2.0 Python SDK for PhotonHub, 3D FDTD for photonics, made by
+LeapField. The pydantic models in
 `photonhub.components` are the single source of truth for the simulation
 JSON wire format; the published simulation schema is generated from them via
 `python -m photonhub.schema emit`.
+
+PhotonHub is in an invitation-only beta. Anyone can install this SDK to
+build and check simulations, estimate their cost, solve modes and read
+results. Running a
+simulation needs the `phsolver` engine or a cloud account, and both come
+with an invitation. There is no public signup. To request an invitation,
+join the waitlist at [leapfield.ai](https://leapfield.ai/#request). Local
+CPU runs need a license, which `photonhub login` sets up. They are free for
+education accounts and for invited closed-test testers until their
+invitation ends; other accounts start with a 30-day trial. Invitations come
+with starter cloud credit.
 
 ## Install
 
@@ -59,20 +71,23 @@ always works.
 For later pip commands on Windows, use `.venv\Scripts\python.exe -m pip`.
 Run `photonhub` as `.venv\Scripts\photonhub.exe` unless the environment is
 activated.
-From the monorepo root, use `python -m pip install -e ./photonhub` after
-activation, or `.venv\Scripts\python.exe -m pip install -e ./photonhub` on
-Windows.
 
-That installs the full scripting client: build simulations, estimate cost,
-run on the **cloud GPU** (`ph.cloud.run_quoted(sim, max_usd=...)` with your beta
-API key), and read results, with no compiler and no engine build. **Local** runs
-(`ph.run_local`) also need the `phsolver` engine binary, which pip does not
-ship: invited beta participants receive the standalone headless solver
-archive (install it with `photonhub install-solver --archive <file> --sha256
-<digest>`, or point `$PHOTONHUB_SOLVER` at it or put it on `PATH`; the copy inside
-the desktop app is locked to that app and is not a standalone command), and
-developers with the monorepo build it with
-`cmake -S engine -B build && cmake --build build`.
+That installs the full scripting client: build simulations, estimate cost
+and read results, with no compiler. Running needs one of two things, both
+by invitation. **Cloud GPU** runs
+(`ph.cloud.run_quoted(sim, device=..., solver=..., max_usd=...)`) need a
+beta account and its SDK key. Without a local release solver, pass
+`solver=` with the solver build your invitation gives, or the call stops
+before any request. Pass `device=` as the
+[cloud guide](https://leapfield.ai/docs/guides/cloud/) shows. **Local** runs
+(`ph.run_local`) need
+the `phsolver` engine binary, which pip does not ship. Invited beta
+participants receive the standalone, CPU-only headless solver archive for
+macOS 14 or later on Apple Silicon or Linux x86-64. Install it with
+`photonhub install-solver --archive <file> --sha256 <digest>`, or point
+`$PHOTONHUB_SOLVER` at it or put it on `PATH`. When the desktop app ships,
+its solver copy will be locked to the app and will not be a standalone
+command.
 
 Optional extras: `photonhub[viz]` (interactive/3D plots), `[gds]` (GDSII
 import/export), `[hdf5]` (HDF5 result export), `[replicate]`, `[notebook]`,
@@ -117,6 +132,55 @@ photonhub-serve-viz              # local result/preview HTTP service (loopback, 
 The `photonhub[app]` extra includes both service dependency sets plus the
 desktop app's file-format integrations.
 
+## Inspect settings and results in your browser
+
+Keep defining and running simulations in Python, and use the local browser
+viewer whenever you want to check a setup or explore a recorded result:
+
+```sh
+python -m pip install "photonhub[viewer]"
+```
+
+```python
+ph.view(sim)                         # geometry, permittivity cuts, and settings
+data = ph.run_local(sim, output_dir="runs/example")
+ph.view(data)                        # recorded settings, fields, and spectra
+ph.view("runs/example")              # reopen results in a later session
+ph.view("simulation.sim.json")       # inspect a saved setup without running it
+```
+
+Each call opens your browser after the local service is ready and waits until
+Ctrl-C. In a notebook or interactive Python session, use
+`viewer = ph.view(sim, block=False)` to continue working, then `viewer.close()`
+when finished. The viewer lasts as long as its Python process; closing its
+browser tab does not stop the service. Combine `open_browser=False` with
+`block=False` to get its local `viewer.url` without opening a tab.
+
+The viewer shows a read-only snapshot. Change settings in your Python code and
+call `ph.view` again to inspect the new setup. Inspection never starts a solver,
+saves over your files, executes notebook cells, or submits a cloud job. Existing
+results and settings can be inspected without a solver installed. The service
+binds only to `127.0.0.1`; it is intended for your own local machine.
+
+The published wheel and source archive include the compiled browser UI. No
+desktop application or Node.js installation is needed to use them. Maintainers
+building the SDK from source need npm; the build hook uses the locked
+frontend dependencies and includes their license notices in both artifacts.
+The browser UI is Apache-2.0; its license and bundled dependency notices are
+included alongside the assets. The native solver and desktop shell have their
+own terms.
+
+To check an installed release on a clean machine, run:
+
+```sh
+python -m photonhub.viewer_smoke
+```
+
+This checks the installed UI files and the settings/results HTTP workflow,
+including HDF5, read-only enforcement, and shutdown. It needs only the SDK's
+`viewer` extra and no solver, source checkout, Node.js, or browser binary.
+Opening a browser to check the rendered interface remains a separate step.
+
 ## See your simulation before you run it
 
 Every `Simulation` plots itself: geometry, sources, monitors, PML, and the
@@ -134,8 +198,7 @@ sim.plot_3d()                     # interactive 3D  (python -m pip install "phot
 Shipped surface as of schema **v1.22.0-alpha.1** (a dispersive solver core
 cross-checked against analytic references: multi-pole Lorentz + Drude ADE
 with a fitted metals library (Au/Ag/Cu/Al) and PEC structures, with recorded
-CPU↔GPU equivalence (the 0.1.4 GPU solver image passed all 65 GPU
-equivalence tests on 2026-09-28) under the numerical contract's tolerances; plus full-vector mode
+CPU↔GPU equivalence under the numerical contract's tolerances; plus full-vector mode
 injection, GDS import (`ph.import_gds`), adjoint gradients, and silicon
 photonic-circuit tools):
 
@@ -146,9 +209,10 @@ photonic-circuit tools):
   port; `data.transmission("out")` and `data.reflection()` read them back as
   spectra. `symmetry=` reduces a symmetric device to the half the solver
   steps, and every view and readout shows the whole device.
-- **Run a simulation:** `ph.run_local(sim)` (subprocess + file protocol;
-  `device="cpu"|"gpu"|"gpu:N"`), `ph.submit(sim)` and `ph.Batch(...)` for many
-  sims in flight.
+- **Run a simulation:** `ph.run_local(sim)` (subprocess + file protocol),
+  `ph.submit(sim)` and `ph.Batch(...)` for many sims in flight. The
+  distributed solver archive runs on the CPU; GPU runs go through
+  `ph.cloud`.
 - **Know the cost first:** `sim.cost_estimate()` (or `ph.quote(sim)`)
   returns a dollar estimate
   from an overridable planning rate per cell and time step *before* you press run; the
@@ -241,7 +305,7 @@ the full S-matrix with `analysis.smatrix`.
   the supported simulation, analysis, cloud and visualization namespaces, plus
   install and quickstart guides.
 - [PhotonHub product overview](https://leapfield.ai/#product)
-- [Request beta access or support](https://leapfield.ai/#request)
-
-The worked-example gallery of executed notebooks lives in the project source
-tree and is shown on the documentation site's examples page.
+- [Join the waitlist](https://leapfield.ai/#request); beta help at
+  [beta@leapfield.ai](mailto:beta@leapfield.ai)
+- [Examples](https://leapfield.ai/docs/examples/): executed device studies
+  with their settings

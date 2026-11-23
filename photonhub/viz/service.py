@@ -236,8 +236,17 @@ def session(data: RunResult, result_id: Optional[str] = None,
     return payload
 
 
+def _recorded_input_bytes(data: RunResult) -> Optional[bytes]:
+    """Read the executed input from its bundle, including an HDF5 embedded copy."""
+    if getattr(data, "_h5_path", None) is not None:
+        text = data._h5_sim_json()
+        return text.encode("utf-8") if text is not None else None
+    path = data.output_dir / "sim.json"
+    return path.read_bytes() if path.is_file() else None
+
+
 def geometry_status(data: RunResult) -> dict:
-    """Trust state for geometry overlays reconstructed from sibling ``sim.json``.
+    """Trust state for overlays from a raw or HDF5 bundle's recorded input.
 
     A modified spec beside immutable field binaries is worse than no overlay: it
     draws persuasive but false structure boundaries over the result.  Newer
@@ -245,13 +254,12 @@ def geometry_status(data: RunResult) -> dict:
     not match.  Legacy bundles without a hash remain viewable but explicitly
     report ``unverified``.
     """
-    path = data.output_dir / "sim.json"
-    if not path.is_file():
-        return {"status": "missing", "expected_sha256": None, "actual_sha256": None}
     try:
-        raw = path.read_bytes()
+        raw = _recorded_input_bytes(data)
+        if raw is None:
+            return {"status": "missing", "expected_sha256": None, "actual_sha256": None}
         actual = hashlib.sha256(raw).hexdigest()
-    except OSError as exc:
+    except (OSError, ValueError, TypeError) as exc:
         return {"status": "invalid", "error": str(exc),
                 "expected_sha256": None, "actual_sha256": None}
     expected = data.manifest.get("provenance", {}).get("input_sha256")
@@ -259,7 +267,7 @@ def geometry_status(data: RunResult) -> dict:
         return {"status": "mismatch", "expected_sha256": str(expected),
                 "actual_sha256": actual}
     try:
-        load_sim_file(path)
+        parse_sim_spec(json.loads(raw.decode("utf-8-sig")))
     except Exception as exc:
         return {"status": "invalid", "error": str(exc),
                 "expected_sha256": str(expected) if expected else None,
@@ -270,7 +278,7 @@ def geometry_status(data: RunResult) -> dict:
 
 
 def recorded_spec(data: RunResult) -> dict:
-    """The raw input document this result actually ran (sibling ``sim.json``).
+    """The input this result ran (sibling or HDF5-embedded ``sim.json``).
 
     Gated on geometry provenance exactly like the scene overlays: a
     mismatched or unparseable sibling would show persuasive but false
@@ -283,28 +291,27 @@ def recorded_spec(data: RunResult) -> dict:
     deleted in that window would surface as a bare 500 instead of a
     withheld-with-reason payload.
     """
-    path = data.output_dir / "sim.json"
-    if not path.is_file():
-        return {"available": False, "geometry_status": "missing",
-                "reason": "this bundle has no sibling sim.json"}
     try:
-        raw_bytes = path.read_bytes()
-    except OSError as exc:
+        raw_bytes = _recorded_input_bytes(data)
+        if raw_bytes is None:
+            return {"available": False, "geometry_status": "missing",
+                    "reason": "this bundle has no recorded sim.json"}
+    except (OSError, ValueError, TypeError) as exc:
         return {"available": False, "geometry_status": "invalid",
                 "reason": str(exc)}
     expected = data.manifest.get("provenance", {}).get("input_sha256")
     actual = hashlib.sha256(raw_bytes).hexdigest()
     if expected and str(expected).lower() != actual:
         return {"available": False, "geometry_status": "mismatch",
-                "reason": "the sibling sim.json is not the input recorded by "
+                "reason": "the recorded sim.json is not the input recorded by "
                           "this result bundle"}
     status = "matched" if expected else "unverified"
     try:
-        raw = json.loads(raw_bytes.decode("utf-8"))
+        raw = json.loads(raw_bytes.decode("utf-8-sig"))
         sim, _ = parse_sim_spec(raw)
     except Exception:
         return {"available": False, "geometry_status": "invalid",
-                "reason": "the sibling sim.json failed to parse"}
+                "reason": "the recorded sim.json failed to parse"}
     # Mode-source provenance evaluated against the RECORDED document itself,
     # so the read-only Sources page reports the truth (a recorded source with
     # a matching solve recipe is "fresh", never "legacy · unverified").
@@ -1551,7 +1558,8 @@ def modal_port_results(data: RunResult) -> dict:
 def sim_for(data: RunResult):
     """The Simulation parsed from the bundle's identity-cached ``sim.json``, or
     None when the bundle carries no geometry."""
-    p = data.output_dir / "sim.json"
+    h5_path = getattr(data, "_h5_path", None)
+    p = h5_path if h5_path is not None else data.output_dir / "sim.json"
     if geometry_status(data)["status"] not in {"matched", "unverified"}:
         return None
     key = str(p.resolve())
@@ -1559,7 +1567,8 @@ def sim_for(data: RunResult):
     hit = _SIM_CACHE.get(key)
     if hit is None or hit[0] != identity:
         from ..components.simulation import Simulation
-        sim = Simulation.from_wire_json(p.read_text())
+        text = data._h5_sim_json() if h5_path is not None else p.read_text()
+        sim = Simulation.from_wire_json(text)
         if len(_SIM_CACHE) >= 8 and key not in _SIM_CACHE:
             _SIM_CACHE.pop(next(iter(_SIM_CACHE)))  # bound: evict oldest
         _SIM_CACHE[key] = (identity, sim)

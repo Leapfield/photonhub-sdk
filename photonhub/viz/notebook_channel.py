@@ -80,12 +80,15 @@ def _read_exact(stream, size: int) -> bytes:
 
 
 def worker_environment(source: dict[str, str]) -> dict[str, str]:
-    """Build from benign launch essentials, never from a scrubbed copy."""
+    """Build from benign launch essentials, never from a scrubbed copy.
+
+    The spend lock is kept: a cell that configures the cloud client with its
+    own key must meet the lock of the shell the Workbench was started from."""
     allowed = {"PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL",
                "LC_CTYPE", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT",
                "WINDIR", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA",
                "MPLCONFIGDIR", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
-               "USERNAME", "COMSPEC", "PATHEXT"}
+               "USERNAME", "COMSPEC", "PATHEXT", "PHOTONHUB_SPEND_LOCK"}
     result = {name: value for name, value in source.items() if name.upper() in allowed}
     result["MPLBACKEND"] = "Agg"
     return result

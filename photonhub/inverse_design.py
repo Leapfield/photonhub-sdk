@@ -576,6 +576,15 @@ class WidthProfile:
     :meth:`density` as ``expand`` and :meth:`jacobian` as ``jacobian``.
     Symmetric or composite shapes are built from these two methods with the
     chain rule.
+
+    ``bias_um`` renders a fabrication corner: both edges move outward by the
+    bias, so the guide is drawn ``widths_um + 2 bias_um`` wide (a negative
+    bias narrows it), and :meth:`jacobian` stays exact. The edge moves along
+    ``width_axis``, so where the width varies along ``axis`` with slope
+    ``tan(theta)`` per edge, the edge's normal offset is
+    ``bias_um cos(theta)``. Use ``dataclasses.replace(profile, bias_um=dy)``
+    for the corners of one profile, one :class:`SimulationCase` each.
+    Structures outside the region are the caller's to bias.
     """
 
     region: DesignRegion
@@ -584,6 +593,7 @@ class WidthProfile:
     positions_um: Tuple[float, ...]
     guide_center_um: float
     edge_um: Optional[float] = None
+    bias_um: float = 0.0
 
     def __post_init__(self) -> None:
         if (self.axis not in ("x", "y", "z") or self.width_axis not in ("x", "y", "z")
@@ -600,6 +610,9 @@ class WidthProfile:
             raise ValueError("guide_center_um must be finite")
         if self.edge_um is not None and not (np.isfinite(self.edge_um) and self.edge_um > 0):
             raise ValueError("edge_um must be positive and finite")
+        if not np.isfinite(self.bias_um):
+            raise ValueError("bias_um must be finite")
+        object.__setattr__(self, "bias_um", float(self.bias_um))
         pitch = self._pitch()
         if self.edge_um is not None and self.edge_um < pitch * (1.0 - 1e-9):
             warnings.warn(
@@ -624,6 +637,7 @@ class WidthProfile:
         eps_min: float = 1.0,
         eps_max: float = 12.25,
         edge_um: Optional[float] = None,
+        bias_um: float = 0.0,
     ) -> "WidthProfile":
         """Profile on a region of one cell per pixel along ``axis`` and
         ``width_axis`` and one pixel across the third axis.
@@ -640,7 +654,7 @@ class WidthProfile:
             eps_min=eps_min, eps_max=eps_max)
         return cls(region=region, axis=axis, width_axis=width_axis,
                    positions_um=tuple(positions_um),
-                   guide_center_um=guide_center_um, edge_um=edge_um)
+                   guide_center_um=guide_center_um, edge_um=edge_um, bias_um=bias_um)
 
     @property
     def num_widths(self) -> int:
@@ -665,6 +679,8 @@ class WidthProfile:
         basis = np.stack([np.interp(s, self.positions_um, e)
                           for e in np.eye(self.num_widths)])
         half = 0.5 * (widths @ basis)
+        if self.bias_um:
+            half = half + self.bias_um
         u = (half[:, None] - np.abs(t[None, :] - self.guide_center_um)) / self._edge() + 0.5
         return u, basis
 
@@ -1350,6 +1366,42 @@ def _transmission_cloud(simulation: Simulation, weights, freq_hz: float):
 _REDUCTIONS = ("mean", "sum", "softmin")
 
 
+def _reduce_values(values: np.ndarray, reduction, weights, softmin_beta: float, *,
+                   symbol: str = "T", unit: str = "frequency"
+                   ) -> Tuple[float, np.ndarray]:
+    """``(F, dF/dvalues)`` of a named or callable reduction, the arithmetic
+    of :meth:`BroadbandModeTransmission.reduce` shared with the multi-case
+    figure of merit. ``weights`` (None for all 1) apply to the named
+    reductions only; ``"softmax"`` is the mirror of ``"softmin"``. The
+    caller validates the name, the weights and ``softmin_beta``."""
+    t = values
+    if callable(reduction):
+        out = reduction(t.copy())
+        if not isinstance(out, tuple) or len(out) != 2:
+            raise ValueError(f"a reduction callable must return (F, dF/d{symbol})")
+        value = float(out[0])
+        slope = np.asarray(out[1], dtype=float)
+        if slope.shape != t.shape or not np.isfinite(value) or not np.all(np.isfinite(slope)):
+            raise ValueError(f"a reduction callable must return a finite F and one "
+                             f"finite dF/d{symbol} per {unit}")
+        return value, slope
+    w = (np.ones_like(t) if weights is None
+         else np.asarray(weights, dtype=float))
+    if reduction == "mean":
+        return float(w @ t / np.sum(w)), w / np.sum(w)
+    if reduction == "sum":
+        return float(w @ t), w.copy()
+    sign = -1.0 if reduction == "softmin" else 1.0
+    z = sign * softmin_beta * t
+    used = w > 0
+    peak = float(np.max(z[used]))
+    e = np.zeros_like(t)
+    e[used] = w[used] * np.exp(z[used] - peak)
+    total = float(np.sum(e))
+    value = sign * (peak + np.log(total / np.sum(w))) / softmin_beta
+    return float(value), e / total
+
+
 def _band_sport(port: TransmissionPort, simulation: Simulation, freqs: Tuple[float, ...],
                 modes_by_freq=None) -> SPort:
     """:meth:`TransmissionPort.sport` recording every frequency of ``freqs``."""
@@ -1550,30 +1602,7 @@ class BroadbandModeTransmission:
         t = np.asarray(transmissions, dtype=float)
         if t.shape != (len(self.freqs_hz),):
             raise ValueError("one transmission per frequency is required")
-        if callable(self.reduction):
-            out = self.reduction(t.copy())
-            if not isinstance(out, tuple) or len(out) != 2:
-                raise ValueError("a reduction callable must return (F, dF/dT)")
-            value = float(out[0])
-            slope = np.asarray(out[1], dtype=float)
-            if slope.shape != t.shape or not np.isfinite(value) or not np.all(np.isfinite(slope)):
-                raise ValueError("a reduction callable must return a finite F and one "
-                                 "finite dF/dT per frequency")
-            return value, slope
-        w = (np.ones_like(t) if self.weights is None
-             else np.asarray(self.weights, dtype=float))
-        if self.reduction == "mean":
-            return float(w @ t / np.sum(w)), w / np.sum(w)
-        if self.reduction == "sum":
-            return float(w @ t), w.copy()
-        z = -self.softmin_beta * t
-        used = w > 0
-        peak = float(np.max(z[used]))
-        e = np.zeros_like(t)
-        e[used] = w[used] * np.exp(z[used] - peak)
-        total = float(np.sum(e))
-        value = -(peak + np.log(total / np.sum(w))) / self.softmin_beta
-        return float(value), e / total
+        return _reduce_values(t, self.reduction, self.weights, self.softmin_beta)
 
     def value(self, data: RunResult, simulation: Optional[Simulation] = None) -> float:
         """The figure of merit ``F``."""
@@ -1612,6 +1641,468 @@ class BroadbandModeTransmission:
                     current[k] += weight * (magnetic if comp.startswith("H") else 1.0)
         readout = dict(a=a, b=b, transmissions=t, value=value, slope=slope)
         return targets, readout
+
+
+# ---------------------------------------------------------------------------
+# Multi-port objective: every port of one forward run in one adjoint run
+# ---------------------------------------------------------------------------
+
+_MERIT_REDUCTIONS = ("mean", "sum", "softmin")
+# d(10 log10 P)/dP = _DB_PER_LOG / P.
+_DB_PER_LOG = 10.0 / np.log(10.0)
+
+
+def _port_names(value, what: str) -> Tuple[str, ...]:
+    names = (value,) if isinstance(value, str) else tuple(value)
+    if not names or not all(isinstance(n, str) and n for n in names):
+        raise ValueError(f"{what} must name one or more ports")
+    if len(set(names)) != len(names):
+        raise ValueError(f"{what} must not repeat a port")
+    return names
+
+
+@dataclass(frozen=True)
+class PowerHinge:
+    """A one-sided penalty on port powers, a term of :class:`PortPowerMerit`.
+
+    For every port named in ``ports`` and every frequency, the excess of the
+    power ``P`` over the threshold in decibels,
+    ``e = 10 log10(P) - threshold_db``, costs ``weight * h(e)``:
+
+    - ``smoothing_db=0`` (default): the hinge ``h(e) = max(0, e)``, zero
+      while the power stays below the threshold and ``weight`` per dB above
+      it. At the threshold itself the figure of merit has no derivative; the
+      slope there is the mean of the two one-sided slopes, half the active
+      one, and a central difference that straddles the threshold is no
+      derivative either.
+    - ``smoothing_db=s > 0``: the softplus ``h(e) = s log(1 + exp(e / s))``,
+      whose slope is continuous. It lies above the hinge by ``s log 2`` at
+      the threshold and by less than ``s exp(-|e| / s)`` elsewhere, so it
+      costs a little below the threshold too.
+
+    ``threshold_db`` is relative to the incident power: -40 is a power ratio
+    of 1e-4. The excess is taken in decibels rather than in linear power so
+    that one ``weight`` reads the same at any threshold (one dB over costs
+    ``weight``, in the units of the maximized powers), and so that the
+    active term's gradient, ``weight (10 / ln 10) grad(P) / P``, is that of
+    ``log P`` and does not vanish however small ``P`` is. A power of exactly
+    0 adds nothing.
+    """
+
+    ports: Tuple[str, ...]
+    threshold_db: float
+    weight: float
+    smoothing_db: float = 0.0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "ports", _port_names(self.ports, "a hinge's ports"))
+        for label in ("threshold_db", "weight", "smoothing_db"):
+            value = float(getattr(self, label))
+            if not np.isfinite(value):
+                raise ValueError(f"{label} must be finite")
+            object.__setattr__(self, label, value)
+        if self.weight < 0:
+            raise ValueError("a hinge's weight must be nonnegative")
+        if self.smoothing_db < 0:
+            raise ValueError("smoothing_db must be nonnegative")
+
+    def penalty(self, powers) -> Tuple[float, np.ndarray]:
+        """``(weight * sum h(e), d/dP)`` over every entry of ``powers``."""
+        from scipy.special import expit
+
+        p = np.asarray(powers, dtype=float)
+        live = p > 0
+        excess = np.full(p.shape, -np.inf)
+        excess[live] = _DB_PER_LOG * np.log(p[live]) - self.threshold_db
+        s = self.smoothing_db
+        if s == 0:
+            cost = np.where(excess > 0, excess, 0.0)
+            gate = np.where(excess > 0, 1.0, np.where(excess == 0, 0.5, 0.0))
+        else:
+            z = excess / s
+            cost = s * (np.maximum(z, 0.0) + np.log1p(np.exp(-np.abs(z))))
+            gate = expit(z)
+        slope = np.zeros(p.shape)
+        slope[live] = self.weight * gate[live] * _DB_PER_LOG / p[live]
+        return float(self.weight * np.sum(cost)), slope
+
+
+@dataclass(frozen=True)
+class PortPowerMerit:
+    """The built-in figure of merit of :class:`MultiPortModeTransmission`: a
+    reduction of the powers to maximize, minus one-sided penalties,
+
+        F = R(P[maximize, :]) - sum over hinges of weight * sum h(e).
+
+    ``R`` reduces every entry of the ``maximize`` rows (each named port at
+    every frequency) as :class:`BroadbandModeTransmission` reduces its
+    frequencies: ``"softmin"`` (default),
+    ``-(1/beta) log(mean(exp(-beta P)))`` with ``beta = softmin_beta``, a
+    smooth worst case between the smallest entry and the mean; ``"mean"``;
+    or ``"sum"``. ``hinges`` are :class:`PowerHinge` terms, such as limits on
+    crosstalk and reflection::
+
+        merit = ph.PortPowerMerit(
+            maximize="through",
+            hinges=(ph.PowerHinge(("left", "right"), threshold_db=-40, weight=0.01),
+                    ph.PowerHinge("input", threshold_db=-40, weight=0.01)))
+
+    Ports are named by the rows of :attr:`MultiPortModeTransmission.rows`:
+    each output port's name, and the input port's name for its reflection.
+    """
+
+    maximize: Tuple[str, ...]
+    reduction: str = "softmin"
+    softmin_beta: float = 20.0
+    hinges: Tuple[PowerHinge, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "maximize", _port_names(self.maximize, "maximize"))
+        if self.reduction not in _MERIT_REDUCTIONS:
+            raise ValueError(f"reduction must be one of {_MERIT_REDUCTIONS}")
+        beta = float(self.softmin_beta)
+        if not (np.isfinite(beta) and beta > 0):
+            raise ValueError("softmin_beta must be positive and finite")
+        object.__setattr__(self, "softmin_beta", beta)
+        hinges = (self.hinges,) if isinstance(self.hinges, PowerHinge) else tuple(self.hinges)
+        if not all(isinstance(h, PowerHinge) for h in hinges):
+            raise ValueError("hinges must be PowerHinge terms")
+        object.__setattr__(self, "hinges", hinges)
+
+    @property
+    def ports(self) -> Tuple[str, ...]:
+        """Every port name the merit reads, in order of first use."""
+        names = list(self.maximize)
+        for hinge in self.hinges:
+            names.extend(n for n in hinge.ports if n not in names)
+        return tuple(names)
+
+    def evaluate(self, powers, rows) -> Tuple[float, np.ndarray]:
+        """``(F, dF/dP)`` at ``powers``, shape ``(len(rows), frequencies)``,
+        whose rows are the ports named ``rows``."""
+        p = np.asarray(powers, dtype=float)
+        rows = tuple(rows)
+        if p.ndim != 2 or p.shape[0] != len(rows):
+            raise ValueError("powers must have one row per port name")
+        missing = [n for n in self.ports if n not in rows]
+        if missing:
+            raise ValueError(f"the merit names port(s) {missing} that the objective does not "
+                             f"read; its rows are {list(rows)}")
+        index = {name: i for i, name in enumerate(rows)}
+        take = [index[n] for n in self.maximize]
+        value, flat = _reduce_values(p[take].ravel(), self.reduction, None, self.softmin_beta,
+                                     symbol="P", unit="port and frequency")
+        slope = np.zeros(p.shape)
+        slope[take] = flat.reshape(len(take), p.shape[1])
+        for hinge in self.hinges:
+            named = [index[n] for n in hinge.ports]
+            cost, dcost = hinge.penalty(p[named])
+            value -= cost
+            slope[named] -= dcost
+        return float(value), slope
+
+
+@dataclass(frozen=True)
+class MultiPortModeTransmission:
+    """Modal powers at several ports and frequencies from one forward run,
+    reduced to one figure of merit whose gradient takes ONE adjoint run.
+
+    One input port and any number of output ports, all
+    :class:`TransmissionPort` planes as in :class:`ModeTransmission`, record
+    every frequency of ``freqs_hz``. The objective reads the matrix of port
+    powers
+
+        P[r, k] = |b_r(f_k)|**2 / |a(f_k)|**2,
+
+    one row ``r`` per output port, in ``output_ports`` order, where ``b_r``
+    is that port's outgoing wave; with ``reflection=True`` a last row is the
+    reflection at the input port, ``b`` its outgoing wave (the backward wave
+    at the input plane), minus ``reflection_background`` when given. ``a`` is
+    the fixed ``incident_amplitudes[k]``, or the same-run incident wave at
+    the input port when ``incident_amplitudes`` is None. :attr:`rows` names
+    the rows: the output ports' names, then the input port's name for its
+    reflection. Port names must differ.
+
+    The figure of merit is ``F = merit(P)``: a :class:`PortPowerMerit`
+    (a softmin, mean or sum of the rows to maximize, minus
+    :class:`PowerHinge` penalties), or a callable taking ``P`` and returning
+    ``(F, dF/dP)`` with ``dF/dP`` of ``P``'s shape.
+
+    :func:`value_and_gradient`, :func:`parametric_value_and_gradient` and
+    :func:`~photonhub.subpixel_value_and_gradient` return ``F`` and its
+    gradient from one forward and one adjoint solve, whatever the number of
+    ports and frequencies. Since ``P`` is read from the forward run, the
+    gradient of ``F`` is ``sum_{r,k} dF/dP[r,k] grad P[r,k]``, and each
+    ``grad P[r,k]`` is the overlap of the forward field with the field of
+    port ``r``'s single-frequency adjoint current at ``f_k``; the adjoint
+    field is linear in its sources, so ONE adjoint run that drives every
+    port plane at once, each sample's current at ``f_k`` scaled by
+    ``dF/dP[r,k]``, carries the whole sum. The frequencies ride delayed
+    copies of the forward pulse exactly as in
+    :class:`BroadbandModeTransmission` (its window, pulse and monitor
+    requirements apply). Ports whose ``dF/dP`` is 0 at a frequency (an
+    inactive hinge) add no current there. Include :meth:`monitors` and the
+    design monitor at ``freqs_hz`` in ``build_forward``.
+
+    With one output port, no reflection and a :class:`PortPowerMerit` that
+    maximizes that port with no hinge, the objective is
+    :class:`BroadbandModeTransmission` with the same reduction: given the
+    same per-frequency port modes, the same value and the same adjoint
+    simulation, so the same gradient bit for bit. (Each objective re-solves
+    its ports' modes at every frequency, and two solves of one mode can
+    differ in their last bits.)
+
+    Incident amplitude. Prefer the fixed references: run the scene once
+    without the design (the input guide continued straight through, the
+    same source, mesh, window and ports) and pass
+    :meth:`reference_incident_amplitudes` of that run as
+    ``incident_amplitudes``. The same-run ``a`` picks up part of the
+    design's reflection through any mismatch between the reference mode and
+    the solver's own guide mode (see :class:`ModeTransmission`), and an
+    optimizer that is asked for low reflection could steer it there. For a
+    reflection row, also pass :meth:`reference_reflection_amplitudes` of the
+    same design-free run as ``reflection_background``: the backward reading
+    at the input plane of a straight guide is not 0, since it holds the
+    incident wave's projection onto the backward mode and what the far
+    boundary returns. Subtracting it removes the projection, which does not
+    depend on the design, and the boundary's return as the straight guide
+    sees it; with the design in place that return passes through the design
+    and changes with it, so that part is removed only approximately. It is
+    a constant, so it changes the value and not the form of the gradient.
+    """
+
+    input_port: TransmissionPort
+    output_ports: Tuple[TransmissionPort, ...]
+    freqs_hz: Tuple[float, ...]
+    merit: Union[PortPowerMerit, Callable[[np.ndarray], Tuple[float, np.ndarray]]]
+    reflection: bool = False
+    incident_amplitudes: Optional[Tuple[complex, ...]] = None
+    reflection_background: Optional[Tuple[complex, ...]] = None
+    _port_cache: list = field(default_factory=list, init=False, repr=False, compare=False)
+    _crop_warned: set = field(default_factory=set, init=False, repr=False, compare=False)
+    _banks: dict = field(default_factory=dict, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.input_port, TransmissionPort):
+            raise ValueError("input_port must be a TransmissionPort")
+        outputs = ((self.output_ports,) if isinstance(self.output_ports, TransmissionPort)
+                   else tuple(self.output_ports))
+        if not outputs or not all(isinstance(p, TransmissionPort) for p in outputs):
+            raise ValueError("output_ports must be one or more TransmissionPort planes")
+        object.__setattr__(self, "output_ports", outputs)
+        names = [self.input_port.name] + [p.name for p in outputs]
+        if len(set(names)) != len(names) or "design_region" in names:
+            raise ValueError("port names must differ and cannot use reserved 'design_region'")
+        freqs = tuple(float(f) for f in np.atleast_1d(np.asarray(self.freqs_hz, dtype=float)))
+        if not freqs or not all(np.isfinite(f) and f > 0 for f in freqs):
+            raise ValueError("freqs_hz must be one or more positive finite frequencies")
+        if len(set(freqs)) != len(freqs):
+            raise ValueError("freqs_hz must not repeat a frequency")
+        object.__setattr__(self, "freqs_hz", freqs)
+        if not isinstance(self.reflection, (bool, np.bool_)):
+            raise ValueError("reflection must be True or False")
+        object.__setattr__(self, "reflection", bool(self.reflection))
+        if self.incident_amplitudes is not None:
+            a = np.atleast_1d(np.asarray(self.incident_amplitudes, dtype=complex))
+            if a.shape != (len(freqs),) or not np.all(np.isfinite(a)) or np.any(a == 0):
+                raise ValueError("incident_amplitudes must hold one finite nonzero "
+                                 "amplitude per frequency")
+            object.__setattr__(self, "incident_amplitudes", tuple(complex(v) for v in a))
+        if self.reflection_background is not None:
+            if not self.reflection:
+                raise ValueError("reflection_background needs reflection=True")
+            r = np.atleast_1d(np.asarray(self.reflection_background, dtype=complex))
+            if r.shape != (len(freqs),) or not np.all(np.isfinite(r)):
+                raise ValueError("reflection_background must hold one finite amplitude "
+                                 "per frequency")
+            object.__setattr__(self, "reflection_background", tuple(complex(v) for v in r))
+        if isinstance(self.merit, PortPowerMerit):
+            missing = [n for n in self.merit.ports if n not in self.rows]
+            if missing:
+                hint = (" (the input port's name is a row only with reflection=True)"
+                        if self.input_port.name in missing else "")
+                raise ValueError(f"the merit names port(s) {missing} that are not rows of "
+                                 f"this objective, {list(self.rows)}{hint}")
+        elif not callable(self.merit):
+            raise ValueError("merit must be a PortPowerMerit or a callable returning "
+                             "(F, dF/dP)")
+        _warn_reference_modes((self.input_port, *outputs))
+
+    @property
+    def rows(self) -> Tuple[str, ...]:
+        """The port name of each row of ``P``: every output port, then the
+        input port when ``reflection`` is on."""
+        names = tuple(p.name for p in self.output_ports)
+        return names + ((self.input_port.name,) if self.reflection else ())
+
+    # -- ports and readout --------------------------------------------------
+
+    def ports(self, simulation: Simulation) -> Tuple[SPort, ...]:
+        """The input port, then every output port, recording every frequency.
+
+        Cached as in :meth:`BroadbandModeTransmission.ports`: the ports of the
+        two most recent simulations by identity, each port's per-frequency
+        modes by port name, grid and domain size."""
+        for known, ports in self._port_cache:
+            if known is simulation:
+                return ports
+        described = (self.input_port, *self.output_ports)
+        ports = []
+        for desc in described:
+            key = (desc.name, repr(simulation.grid), tuple(simulation.size_um))
+            bank = self._banks.get(key)
+            port = _band_sport(desc, simulation, self.freqs_hz, modes_by_freq=bank)
+            if key not in self._banks:
+                self._banks[key] = port.monitor._resolved_modes_by_freq()
+            ports.append(port)
+        ports = tuple(ports)
+        self._port_cache.append((simulation, ports))
+        del self._port_cache[:-2]
+        _warn_cropped_ports(self._crop_warned, described, ports, simulation)
+        return ports
+
+    def monitors(self, simulation: Simulation) -> Tuple[ProfileMonitor, ...]:
+        """The four-field monitors of every port, input first, for ``build_forward``."""
+        return tuple(p.monitor.field_monitor for p in self.ports(simulation))
+
+    def waves(self, data: RunResult, simulation: Optional[Simulation] = None
+              ) -> Tuple[np.ndarray, np.ndarray]:
+        """Same-run incident waves ``a`` (one per frequency) and outgoing waves
+        ``b`` (one row per row of ``P``), before any background subtraction."""
+        simulation = simulation if simulation is not None else data.simulation
+        ports = self.ports(simulation)
+        a = _at_frequencies(ports[0].incoming(data), self.freqs_hz)
+        out = [_at_frequencies(p.outgoing(data), self.freqs_hz) for p in ports[1:]]
+        if self.reflection:
+            out.append(_at_frequencies(ports[0].outgoing(data), self.freqs_hz))
+        if self.incident_amplitudes is None and np.any(a == 0):
+            raise ValueError("incident amplitude at input port is zero")
+        return a, np.stack(out)
+
+    def reference_incident_amplitudes(
+        self, data: RunResult, simulation: Optional[Simulation] = None
+    ) -> Tuple[complex, ...]:
+        """Every ``a_ref(f_k)`` from one design-free run, for
+        ``incident_amplitudes``.
+
+        Run the scene without the design (the input guide continued
+        straight, the same source, mesh, run window and ports) and pass the
+        returned amplitudes to a new objective with the same ports and
+        frequencies."""
+        simulation = simulation if simulation is not None else data.simulation
+        a = _at_frequencies(self.ports(simulation)[0].incoming(data), self.freqs_hz)
+        if not np.all(np.isfinite(a)) or np.any(a == 0):
+            raise ValueError("reference incident amplitudes must be finite and nonzero")
+        return tuple(complex(v) for v in a)
+
+    def reference_reflection_amplitudes(
+        self, data: RunResult, simulation: Optional[Simulation] = None
+    ) -> Tuple[complex, ...]:
+        """The backward wave at the input plane of the same design-free run,
+        per frequency, for ``reflection_background``."""
+        simulation = simulation if simulation is not None else data.simulation
+        r = _at_frequencies(self.ports(simulation)[0].outgoing(data), self.freqs_hz)
+        if not np.all(np.isfinite(r)):
+            raise ValueError("reference reflection amplitudes must be finite")
+        return tuple(complex(v) for v in r)
+
+    def _denominators(self, a: np.ndarray) -> np.ndarray:
+        if self.incident_amplitudes is None:
+            return a
+        return np.asarray(self.incident_amplitudes, dtype=complex)
+
+    def _outgoing(self, b: np.ndarray) -> np.ndarray:
+        """``b`` with the reflection background subtracted from its last row."""
+        if self.reflection_background is None:
+            return b
+        b = b.copy()
+        b[-1] = b[-1] - np.asarray(self.reflection_background, dtype=complex)
+        return b
+
+    def amplitudes(self, data: RunResult, simulation: Optional[Simulation] = None
+                   ) -> np.ndarray:
+        """Complex ``b_r(f_k) / a(f_k)``, shape ``(rows, frequencies)``."""
+        a, b = self.waves(data, simulation)
+        return self._outgoing(b) / self._denominators(a)[None, :]
+
+    def powers(self, data: RunResult, simulation: Optional[Simulation] = None
+               ) -> np.ndarray:
+        """The port powers ``P``, shape ``(rows, frequencies)``."""
+        return np.abs(self.amplitudes(data, simulation)) ** 2
+
+    def evaluate(self, powers) -> Tuple[float, np.ndarray]:
+        """``(F, dF/dP)`` of the merit at ``powers``."""
+        p = np.asarray(powers, dtype=float)
+        shape = (len(self.rows), len(self.freqs_hz))
+        if p.shape != shape:
+            raise ValueError(f"powers must have shape {shape} (rows, frequencies)")
+        if isinstance(self.merit, PortPowerMerit):
+            return self.merit.evaluate(p, self.rows)
+        out = self.merit(p.copy())
+        if not isinstance(out, tuple) or len(out) != 2:
+            raise ValueError("a merit callable must return (F, dF/dP)")
+        value = float(out[0])
+        slope = np.asarray(out[1], dtype=float)
+        if slope.shape != shape or not np.isfinite(value) or not np.all(np.isfinite(slope)):
+            raise ValueError(f"a merit callable must return a finite F and a finite dF/dP "
+                             f"of shape {shape} (rows, frequencies)")
+        return value, slope
+
+    def value(self, data: RunResult, simulation: Optional[Simulation] = None) -> float:
+        """The figure of merit ``F``."""
+        return self.evaluate(self.powers(data, simulation))[0]
+
+    def _adjoint_targets(self, simulation: Simulation, data: RunResult):
+        """Per port sample, the adjoint current each frequency needs: the
+        transpose weights of every row's outgoing reading scaled by
+        ``dF/dP[r, k]``, and of the input port's incident reading when it is
+        read from the same run, with the half-step phase of magnetic
+        injection. Returns ``(targets, readout)``; with one output port, no
+        reflection and the same reduction, ``targets`` equals that of
+        :class:`BroadbandModeTransmission` key for key and bit for bit."""
+        ports = self.ports(simulation)
+        pin = ports[0]
+        readers = [(p, p.out_direction) for p in ports[1:]]
+        if self.reflection:
+            readers.append((pin, pin.out_direction))
+        a, raw = self.waves(data, simulation)
+        b = self._outgoing(raw)
+        den = self._denominators(a)
+        powers = np.abs(b / den[None, :]) ** 2
+        value, slope = self.evaluate(powers)
+        dt = _time_step(simulation)
+        n = len(self.freqs_hz)
+        targets: dict = {}
+        for k, f in enumerate(self.freqs_hz):
+            power_in = abs(den[k]) ** 2
+            factors = [(port, direction, slope[r, k] * np.conj(b[r, k]) / power_in)
+                       for r, (port, direction) in enumerate(readers)]
+            if self.incident_amplitudes is None:
+                incident = sum(-slope[r, k] * abs(b[r, k]) ** 2 * np.conj(a[k]) / power_in ** 2
+                               for r in range(len(readers)))
+                factors.insert(0, (pin, pin.in_direction, incident))
+            magnetic = -np.exp(0.5j * 2 * np.pi * f * dt)
+            for port, direction, factor in factors:
+                if factor == 0:
+                    continue
+                for comp, point, weight in _transmission_port_weights(
+                        port, direction, data, f, factor):
+                    key = (comp, tuple(round(p, 12) for p in point))
+                    current = targets.setdefault(key, np.zeros(n, dtype=complex))
+                    current[k] += weight * (magnetic if comp.startswith("H") else 1.0)
+        readout = dict(a=a, b=b, powers=powers, value=value, slope=slope)
+        return targets, readout
+
+
+# Objectives whose gradient runs one adjoint for all their frequencies.
+_BAND_OBJECTIVES = (BroadbandModeTransmission, MultiPortModeTransmission)
+
+
+def _objective_freqs(objective) -> Tuple[float, ...]:
+    """The frequencies an objective reads: all of a band objective's, else its one."""
+    if isinstance(objective, _BAND_OBJECTIVES):
+        return objective.freqs_hz
+    return (objective.freq_hz,)
 
 
 def _pulse_terms(pulse, freqs) -> Tuple[np.ndarray, np.ndarray]:
@@ -1754,6 +2245,13 @@ def _band_pulse(simulation: Simulation, freqs: Tuple[float, ...]):
     return pulse
 
 
+# Both band objectives share the tap solve, so the message names both slopes.
+_NO_ADJOINT_CURRENT = (
+    "the broadband adjoint has no current: no power changes F to first order "
+    "(every dF/dT_k of a broadband objective or dF/dP of a multi-port merit is "
+    "zero, or so is every outgoing amplitude it multiplies)")
+
+
 def _tap_sources(targets: dict, plan: _TapPlan):
     """The adjoint point currents for per-sample targets, and how to undo
     the engine's normalization.
@@ -1763,16 +2261,12 @@ def _tap_sources(targets: dict, plan: _TapPlan):
     first dipole's pulse, whose spectrum the engine normalizes by."""
     keys = list(targets)
     if not keys:
-        raise ValueError("the broadband adjoint has no current: no transmission "
-                         "changes F to first order (dF/dT_k or the output amplitude "
-                         "is zero at every frequency)")
+        raise ValueError(_NO_ADJOINT_CURRENT)
     coefficients = plan.solve(np.stack([targets[k] for k in keys]))
     magnitude = np.abs(coefficients)
     scale = float(np.max(magnitude))
     if not scale > 0:
-        raise ValueError("the broadband adjoint has no current: no transmission "
-                         "changes F to first order (dF/dT_k or the output amplitude "
-                         "is zero at every frequency)")
+        raise ValueError(_NO_ADJOINT_CURRENT)
     first = np.unravel_index(int(np.argmax(magnitude)), magnitude.shape)
     order = [first] + [(i, m) for i in range(len(keys)) for m in range(plan.taps)
                        if (i, m) != first]
@@ -1841,6 +2335,34 @@ class BroadbandGradientResult(GradientResult):
 
 
 @dataclass
+class MultiPortGradientResult(GradientResult):
+    """Objective and gradient of a :class:`MultiPortModeTransmission`.
+
+    ``value`` is ``F`` and ``grad`` is ``dF/drho``, from one forward and one
+    adjoint solve. ``rows`` names the rows of ``powers`` (the port powers
+    ``P``, shape ``(rows, frequencies)``), of ``amplitudes`` (``b/a``, the
+    reflection background subtracted) and of ``dF_dP``, the merit's slopes;
+    ``amplitude`` holds ``amplitudes`` too. ``gradients_by_freq[k]`` is
+    frequency ``k``'s part of ``grad``, already weighted by ``dF_dP[:, k]``;
+    the parts sum to ``grad``. ``taps``, ``tap_span_s``, ``tap_condition``,
+    ``adjoint_extra_steps`` and ``adjoint_dipoles`` describe the adjoint
+    drive as in :class:`BroadbandGradientResult`; the dipoles of every port
+    plane are counted.
+    """
+    freqs_hz: Tuple[float, ...] = ()
+    rows: Tuple[str, ...] = ()
+    powers: Optional[np.ndarray] = None
+    amplitudes: Optional[np.ndarray] = None
+    dF_dP: Optional[np.ndarray] = None
+    gradients_by_freq: Optional[np.ndarray] = None
+    taps: int = 0
+    tap_span_s: float = 0.0
+    tap_condition: float = float("nan")
+    adjoint_extra_steps: int = 0
+    adjoint_dipoles: int = 0
+
+
+@dataclass
 class FiniteDifferenceResult:
     """Adjoint and central finite-difference gradients from real solver runs.
 
@@ -1882,7 +2404,10 @@ class ParametricGradientResult:
     it or it is a central difference of ``expand``. ``rho`` is
     ``expand(params)``. ``density_gradient`` is the underlying
     :class:`GradientResult`, with the forward and adjoint simulations and
-    their run lengths.
+    their run lengths. The volume-smoothed path,
+    :func:`~photonhub.subpixel_value_and_gradient`, returns the subclass
+    :class:`~photonhub.SubpixelGradientResult`, where ``rho`` holds box face
+    coordinates instead of densities and the same identity holds.
     """
 
     value: float
@@ -1973,10 +2498,9 @@ def _validate_pml_clear(simulation: Simulation, region: DesignRegion,
             last = np.floor(right + face - off) + off
             if first < simulation.pml_num_layers or last > n_cells[a] - simulation.pml_num_layers:
                 raise ValueError(f"design E node lies inside the {name} PML slab")
-    transmission = isinstance(objective, (ModeTransmission, BroadbandModeTransmission))
+    transmission = isinstance(objective, (ModeTransmission,) + _BAND_OBJECTIVES)
     if transmission:
-        freqs = (objective.freqs_hz if isinstance(objective, BroadbandModeTransmission)
-                 else (objective.freq_hz,))
+        freqs = _objective_freqs(objective)
         expected_monitors = objective.monitors(simulation)
         actual = {m.name: m for m in simulation.monitors}
         for expected in expected_monitors:
@@ -2033,14 +2557,17 @@ def _validate_pml_clear(simulation: Simulation, region: DesignRegion,
                  else position > plane > edge) for position in source_positions):
             raise ValueError(
                 "input port readout rows must lie between its mode source and the design")
-        out = objective.output_port
-        out_axis = "xyz".index(out.axis)
-        out_plane = objective.ports(simulation)[1].monitor.field_monitor.center_um[out_axis]
-        low_edge = (region.cells[out_axis][0] + region.box_face_offset_cells) * dl
-        high_edge = (region.cells[out_axis][1] + region.box_face_offset_cells) * dl
-        if not (out_plane - dl / 4 > high_edge if out.out_direction == "+"
-                else out_plane + dl / 4 < low_edge):
-            raise ValueError("output port readout rows must lie outside the design")
+        several = isinstance(objective, MultiPortModeTransmission)
+        outputs = objective.output_ports if several else (objective.output_port,)
+        for out, sport in zip(outputs, objective.ports(simulation)[1:]):
+            out_axis = "xyz".index(out.axis)
+            out_plane = sport.monitor.field_monitor.center_um[out_axis]
+            low_edge = (region.cells[out_axis][0] + region.box_face_offset_cells) * dl
+            high_edge = (region.cells[out_axis][1] + region.box_face_offset_cells) * dl
+            if not (out_plane - dl / 4 > high_edge if out.out_direction == "+"
+                    else out_plane + dl / 4 < low_edge):
+                raise ValueError("output port readout rows must lie outside the design"
+                                 + (f" (port {out.name!r})" if several else ""))
 
 
 # ---------------------------------------------------------------------------
@@ -2050,15 +2577,18 @@ def _validate_pml_clear(simulation: Simulation, region: DesignRegion,
 BuildForward = Callable[[np.ndarray], Simulation]
 """User callback: ``rho -> Simulation``. Must place the domain/source and
 include ``region.monitor(freq)`` (``region.monitor(objective.freqs_hz)`` for a
-:class:`BroadbandModeTransmission`), the objective's monitor or monitors, and
-``region.structures(rho)``. Use the ``monitors(simulation)`` method of
-:class:`ModeTransmission` or :class:`BroadbandModeTransmission` for the input
-and output planes."""
+:class:`BroadbandModeTransmission` or :class:`MultiPortModeTransmission`), the
+objective's monitor or monitors, and ``region.structures(rho)``. Use the
+``monitors(simulation)`` method of :class:`ModeTransmission`,
+:class:`BroadbandModeTransmission` or :class:`MultiPortModeTransmission` for
+the port planes."""
 
 
-Objective = Union[PointIntensity, ModePower, ModeTransmission, BroadbandModeTransmission]
+Objective = Union[PointIntensity, ModePower, ModeTransmission, BroadbandModeTransmission,
+                  MultiPortModeTransmission]
 """An objective with a transpose-matched adjoint source: one of the
-single-frequency objectives, or :class:`BroadbandModeTransmission`."""
+single-frequency objectives, :class:`BroadbandModeTransmission` or
+:class:`MultiPortModeTransmission`."""
 
 
 def _named_components(simulation: Simulation, objective: Objective) -> Tuple[list, Optional[str]]:
@@ -2223,12 +2753,18 @@ def _adjoint_simulation_parts(
     *,
     monitor_name: str = "design_region",
     _validated: bool = False,
+    _subpixel_volume: bool = False,
 ):
-    """Shared adjoint specification, readout weight, and physical factor."""
-    if isinstance(objective, BroadbandModeTransmission):
-        raise ValueError("a broadband objective's adjoint is built by "
+    """Shared adjoint specification, readout weight, and physical factor.
+
+    ``_subpixel_volume`` lets a forward run that smooths with the volume
+    average through: :mod:`photonhub.subpixel_gradient` has checked it."""
+    if isinstance(objective, _BAND_OBJECTIVES):
+        kind = ("a multi-port" if isinstance(objective, MultiPortModeTransmission)
+                else "a broadband")
+        raise ValueError(f"{kind} objective's adjoint is built by "
                          "value_and_gradient; it has no single-frequency manual path")
-    if forward_simulation.subpixel:
+    if forward_simulation.subpixel and not _subpixel_volume:
         raise ValueError("manual adjoint requires a subpixel-off forward simulation")
     if any(forward_simulation.symmetry) or any(forward_simulation.origin_um):
         raise ValueError("manual adjoint requires an explicit, unsymmetrized domain")
@@ -2323,9 +2859,17 @@ def value_and_gradient(
     result; the forward run's other settings, its stop rule included, carry
     over. ``beta`` is refused for it. The broadband path is validated on the
     CPU.
+
+    With a :class:`MultiPortModeTransmission` the forward run reads the
+    powers of every port at every frequency, and ONE adjoint run drives
+    every port plane with its adjoint current scaled by the merit's
+    ``dF/dP`` (see that class); the result is a
+    :class:`MultiPortGradientResult`. Its adjoint window, taps and the
+    refusal of ``beta`` are those of the broadband objective. The multi-port
+    path is validated on the CPU.
     """
-    if isinstance(objective, BroadbandModeTransmission) and beta is not None:
-        raise ValueError("beta= is not supported for a broadband objective")
+    if isinstance(objective, _BAND_OBJECTIVES) and beta is not None:
+        raise ValueError("beta= is not supported for a broadband or multi-port objective")
     run_kwargs = dict(run_kwargs or {})
     run_kwargs.setdefault("quiet", True)
     if device is not None:
@@ -2354,16 +2898,38 @@ def value_and_gradient(
     if fwd_sim.subpixel:
         warnings.warn("inverse-design objective and gradient use the subpixel-off model",
                       UserWarning, stacklevel=caller_stacklevel())
-    if isinstance(objective, BroadbandModeTransmission):
+    if isinstance(objective, _BAND_OBJECTIVES):
         return _broadband_value_and_gradient(
             fwd_sim.model_copy(update={"subpixel": False}), region, objective,
             run_kwargs, monitor_name)
     if beta is not None and _warn_beta:
         warnings.warn("beta= is deprecated; omit it to use the derived discrete adjoint coefficient",
                       DeprecationWarning, stacklevel=caller_stacklevel())
-    shutoff = fwd_sim.run.shutoff
     # Both box indicators and custom-medium weights assume smoothing is off.
     fwd_sim = fwd_sim.model_copy(update={"subpixel": False})
+    return _single_frequency_gradient(fwd_sim, region, objective, run_kwargs,
+                                      monitor_name, beta)
+
+
+def _single_frequency_gradient(fwd_sim: Simulation, region: DesignRegion,
+                               objective: Objective, run_kwargs: dict,
+                               monitor_name: str, beta: Optional[complex] = None,
+                               *, assemble=None, check_adjoint=None,
+                               subpixel_volume: bool = False) -> GradientResult:
+    """The forward and adjoint solves of a single-frequency objective.
+
+    ``fwd_sim`` is validated. ``assemble(forward, adjoint, coeff, freq_hz,
+    beta)`` contracts the two runs' design fields, :func:`assemble_gradient`
+    by default; ``check_adjoint(adj_sim)`` runs before the adjoint solve; and
+    ``subpixel_volume`` lets a volume-smoothed forward run through, as
+    :mod:`photonhub.subpixel_gradient` uses them."""
+    run_kwargs = dict(run_kwargs)
+    shutoff = fwd_sim.run.shutoff
+    if assemble is None:
+        def assemble(forward, adjoint, coeff, freq_hz, factor):
+            return assemble_gradient(region, forward, adjoint, coeff, freq_hz,
+                                     monitor_name=monitor_name, beta=factor)
+
     def solve_pair(output_root: Path):
         forward = run_local(fwd_sim, **{**run_kwargs,
                                        "output_dir": output_root / "forward"})
@@ -2373,17 +2939,18 @@ def value_and_gradient(
         u = objective.amplitude(forward)
         adj_sim, coeff, derived_beta = _adjoint_simulation_parts(
             fwd_sim, forward, region, objective, monitor_name=monitor_name,
-            _validated=True)
+            _validated=True, _subpixel_volume=subpixel_volume)
         if beta is not None:
             derived_beta = beta
+        if check_adjoint is not None:
+            check_adjoint(adj_sim)
 
         adjoint = run_local(adj_sim, **{**run_kwargs,
                                        "output_dir": output_root / "adjoint"})
         if adjoint.aborted:
             raise RuntimeError(f"adjoint run aborted: {adjoint.abort_reason}")
 
-        g = assemble_gradient(region, forward, adjoint, coeff, objective.freq_hz,
-                              monitor_name=monitor_name, beta=derived_beta)
+        g = assemble(forward, adjoint, coeff, objective.freq_hz, derived_beta)
         value = objective.value(forward)
         # RunResult reads monitors lazily. Cache them before removing temporary
         # solver output, so the returned results remain usable.
@@ -2438,17 +3005,25 @@ def _extended_run(run, extra_steps: int, dt: float):
 
 
 def _broadband_value_and_gradient(fwd_sim: Simulation, region: DesignRegion,
-                                  objective: BroadbandModeTransmission,
-                                  run_kwargs: dict, monitor_name: str
-                                  ) -> BroadbandGradientResult:
-    """One forward and one adjoint solve for a broadband objective.
+                                  objective, run_kwargs: dict, monitor_name: str,
+                                  *, assemble=None, check_adjoint=None
+                                  ) -> Union[BroadbandGradientResult, MultiPortGradientResult]:
+    """One forward and one adjoint solve for a broadband or multi-port
+    objective (any of ``_BAND_OBJECTIVES``).
 
     ``fwd_sim`` is the validated, subpixel-off forward simulation. The
     adjoint drives every port sample with the tap currents of
     :func:`_tap_sources` and records the forward run's own design monitor;
     each frequency's adjoint field is restored from the engine's
     normalization by ``S_first(f_k) g / R_k`` and contracted with the
-    forward field and the leapfrog factor at ``f_k``."""
+    forward field and the leapfrog factor at ``f_k``. ``assemble`` and
+    ``check_adjoint`` are the hooks of :func:`_single_frequency_gradient`;
+    with them a volume-smoothed forward run is
+    :mod:`photonhub.subpixel_gradient`'s, already checked."""
+    if assemble is None:
+        def assemble(forward, adjoint, coeff, freq_hz, factor):
+            return assemble_gradient(region, forward, adjoint, coeff, freq_hz,
+                                     monitor_name=monitor_name, beta=factor)
     freqs = objective.freqs_hz
     design = [m for m in fwd_sim.monitors if m.name == monitor_name]
     if (len(design) != 1 or set(design[0].fields) != {"Ex", "Ey", "Ez"}
@@ -2471,15 +3046,16 @@ def _broadband_value_and_gradient(fwd_sim: Simulation, region: DesignRegion,
         adj_sim = fwd_sim.model_copy(update={
             "sources": sources, "monitors": (design[0],),
             "run": _extended_run(fwd_sim.run, extra_steps, dt)})
+        if check_adjoint is not None:
+            check_adjoint(adj_sim)
         adjoint = run_local(adj_sim, **{**run_kwargs,
                                        "output_dir": output_root / "adjoint"})
         if adjoint.aborted:
             raise RuntimeError(f"adjoint run aborted: {adjoint.abort_reason}")
         normalization = _pulse_spectrum(first, freqs) * scale / plan.reference
         parts = np.stack([
-            assemble_gradient(region, forward, adjoint, complex(normalization[k]), f,
-                              monitor_name=monitor_name,
-                              beta=-2j * _discrete_omega(fwd_sim, f) * _EPS0)
+            assemble(forward, adjoint, complex(normalization[k]), f,
+                     -2j * _discrete_omega(fwd_sim, f) * _EPS0)
             for k, f in enumerate(freqs)])
         for result in (forward, adjoint):
             for name in result.monitor_names:
@@ -2494,17 +3070,23 @@ def _broadband_value_and_gradient(fwd_sim: Simulation, region: DesignRegion,
     else:
         forward, adjoint, adj_sim, readout, parts, dipoles = solve_pair(Path(output_dir))
     den = objective._denominators(readout["a"])
-    ratio = readout["b"] / den
-    return BroadbandGradientResult(
+    common = dict(
         value=readout["value"], grad=np.sum(parts, axis=0),
-        forward=forward, adjoint=adjoint, amplitude=ratio,
+        forward=forward, adjoint=adjoint,
         forward_simulation=fwd_sim, adjoint_simulation=adj_sim,
         forward_steps_run=forward.steps_run, adjoint_steps_run=adjoint.steps_run,
-        shutoff=fwd_sim.run.shutoff, freqs_hz=freqs,
-        transmissions=readout["transmissions"], amplitudes=ratio,
-        dF_dT=readout["slope"], gradients_by_freq=parts, taps=plan.taps,
-        tap_span_s=plan.span_s, tap_condition=plan.condition,
+        shutoff=fwd_sim.run.shutoff, freqs_hz=freqs, gradients_by_freq=parts,
+        taps=plan.taps, tap_span_s=plan.span_s, tap_condition=plan.condition,
         adjoint_extra_steps=extra_steps, adjoint_dipoles=dipoles)
+    if isinstance(objective, MultiPortModeTransmission):
+        ratios = readout["b"] / den[None, :]
+        return MultiPortGradientResult(
+            amplitude=ratios, rows=objective.rows, powers=readout["powers"],
+            amplitudes=ratios, dF_dP=readout["slope"], **common)
+    ratio = readout["b"] / den
+    return BroadbandGradientResult(
+        amplitude=ratio, transmissions=readout["transmissions"], amplitudes=ratio,
+        dF_dT=readout["slope"], **common)
 
 
 def finite_difference_check(
@@ -2561,19 +3143,26 @@ def _fd_options(device: Optional[str], run_kwargs: Optional[dict]) -> dict:
     return options
 
 
-def _central_differences(build_forward, objective, selected, h, render, options):
+def _central_differences(build_forward, objective, selected, h, render, options,
+                         prepare=None):
     """Two forward solves per selected control at ``render(i, +1)`` and
-    ``render(i, -1)``; returns the differences, run lengths and values."""
+    ``render(i, -1)``; returns the differences, run lengths and values.
+
+    ``prepare(sim)`` returns the simulation to solve; by default the built
+    one with subpixel smoothing off, the model of :func:`value_and_gradient`.
+    :mod:`photonhub.subpixel_gradient` keeps its volume-smoothed forward."""
     fd = np.empty(len(selected), dtype=float)
     lengths = []
     values = []
+    if prepare is None:
+        def prepare(sim):
+            return sim.model_copy(update={"subpixel": False})
     with tempfile.TemporaryDirectory(prefix="photonhub-fd-") as directory:
         for j, i in enumerate(selected):
             pair = []
             steps = []
             for sign, label in ((1, "plus"), (-1, "minus")):
-                sim = build_forward(render(i, sign))
-                sim = sim.model_copy(update={"subpixel": False})
+                sim = prepare(build_forward(render(i, sign)))
                 result = run_local(
                     sim, **{**options, "output_dir": Path(directory) / f"{i}-{label}"})
                 if result.aborted:
@@ -3228,6 +3817,23 @@ def optimize(
 # Parameter (shape) optimization: a handful of geometric design variables
 # ---------------------------------------------------------------------------
 
+def _penalized(p: np.ndarray, value: float, grad: np.ndarray, penalty, sign: float,
+               penalties: List[float]) -> Tuple[float, np.ndarray]:
+    """The merit and its gradient with ``penalty(p)`` counted against the
+    design (subtracted when maximizing, ``sign`` 1, added when minimizing);
+    the penalty's value is appended to ``penalties``. Without a penalty the
+    merit is ``value`` itself."""
+    if penalty is None:
+        return value, grad
+    pv, pg = penalty(p.copy())
+    pg = np.asarray(pg, dtype=float)
+    if not np.isfinite(pv) or pg.shape != p.shape or not np.all(np.isfinite(pg)):
+        raise ValueError("penalty(p) must return a finite value and a finite "
+                         "gradient shaped like p")
+    penalties.append(float(pv))
+    return value - sign * float(pv), grad - sign * pg
+
+
 @dataclass
 class ParametricResult:
     """Shape-optimization history and the best parameters seen.
@@ -3312,7 +3918,12 @@ def optimize_parametric(
     maximizing and ``J + penalty`` when minimizing, so the penalty always
     counts against the design. ``history`` keeps ``J`` and
     ``penalty_history`` the penalty, each per evaluation, and the best
-    evaluation is the one with the best merit."""
+    evaluation is the one with the best merit.
+
+    A figure of merit over several simulations that share ``p`` (fabrication
+    corners, wavelengths, thicknesses), or a run that must survive a crash,
+    goes through :func:`optimize_multi_case`; one :class:`SimulationCase`
+    there is this optimization with a checkpoint."""
     if beta is not None:
         warnings.warn("beta= is deprecated; omit it to use the derived discrete adjoint coefficient",
                       DeprecationWarning, stacklevel=caller_stacklevel())
@@ -3329,17 +3940,7 @@ def optimize_parametric(
                           jacobian=jacobian, fd_step=fd_step, device=device,
                           run_kwargs=run_kwargs, monitor_name="design_region",
                           beta=beta, check_jacobian=check_jacobian and not history)
-        merit, merit_grad = res.value, res.grad
-        if penalty is not None:
-            value, gradient = penalty(p.copy())
-            gradient = np.asarray(gradient, dtype=float)
-            if not np.isfinite(value) or gradient.shape != p.shape or \
-                    not np.all(np.isfinite(gradient)):
-                raise ValueError("penalty(p) must return a finite value and a finite "
-                                 "gradient shaped like p")
-            penalties.append(float(value))
-            merit = res.value - sign * float(value)
-            merit_grad = res.grad - sign * gradient
+        merit, merit_grad = _penalized(p, res.value, res.grad, penalty, sign, penalties)
         history.append(res.value)
         params_history.append(p.copy())
         grads.append(res.grad.copy())
@@ -3358,3 +3959,17 @@ def optimize_parametric(
                             rho=np.asarray(expand(state["p"]), float),
                             history=history, params_history=params_history,
                             best=best, grads=grads, penalty_history=penalties)
+
+
+# The figure of merit over several simulations builds on the functions above
+# and lives in its own module; it is re-exported here so that this module
+# stays the one namespace of the adjoint tools.
+from .multi_case import (  # noqa: E402,F401 - re-exported
+    MultiCaseFiniteDifferenceResult,
+    MultiCaseGradientResult,
+    MultiCaseResult,
+    SimulationCase,
+    multi_case_finite_difference_check,
+    multi_case_value_and_gradient,
+    optimize_multi_case,
+)

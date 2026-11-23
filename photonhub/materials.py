@@ -61,7 +61,7 @@ from __future__ import annotations
 
 import math
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -69,6 +69,7 @@ import numpy as np
 from .components.structures import (MAX_ADE_POLES, DrudePole,
                                     LorentzPole, Medium)
 from ._compat import caller_stacklevel, legacy_keywords
+from ._material_properties import LIBRARY, MaterialProperties
 from .constants import c0, eps0
 
 __all__ = [
@@ -301,6 +302,10 @@ class LorentzFit:
     resonance_frequency_hz: Optional[float]  # None for the degenerate fit
     conductivity_s_per_m: float
     max_abs_n_error: float  # max |n_fit - n_literature| over the band
+    # The Material this fit was made from (set by Material.lorentz_fit), which
+    # the medium the fit builds carries on. Not a constructor argument and no
+    # part of the fit's value: the comparison, the hash and the repr skip it.
+    _material: Optional["Material"] = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def pole_wavelength_um(self) -> Optional[float]:
@@ -323,11 +328,13 @@ class LorentzFit:
     @property
     def medium(self) -> Medium:
         """Construct a ``Medium`` from the fitted permittivity, conductivity, and pole."""
-        return Medium(
+        medium = Medium(
             permittivity=self.eps_inf,
             conductivity_s_per_m=self.conductivity_s_per_m,
             lorentz=self.pole,
         )
+        medium._material = self._material
+        return medium
 
     def eps_model(self, wavelength_um) -> np.ndarray:
         """The fitted real permittivity at ``wavelength_um`` (µm)."""
@@ -393,12 +400,17 @@ class PoleFit:
     drude: Tuple[DrudePole, ...]
     max_abs_eps_error: float
     max_rel_eps_error: float
+    # The Material this fit was made from (set by Material.pole_fit), as on
+    # LorentzFit: carried on by the medium, and no part of the fit's value.
+    _material: Optional["Material"] = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def medium(self) -> Medium:
         """The dispersive engine :class:`Medium` (poles in fit order)."""
-        return Medium(permittivity=self.eps_inf, poles=self.lorentz,
-                      drude=self.drude)
+        medium = Medium(permittivity=self.eps_inf, poles=self.lorentz,
+                        drude=self.drude)
+        medium._material = self._material
+        return medium
 
     def eps_model(self, wavelength_um) -> np.ndarray:
         """Complex model permittivity at ``wavelength_um`` (µm)."""
@@ -474,6 +486,10 @@ class Material:
     valid_range_um: Tuple[float, float]
     reference: str
     comments: str = ""
+    # The property groups beyond optics (thermal, semiconductor), each number
+    # with its source, or None. The built-in entries read theirs from one
+    # table at the end of this module; see :meth:`with_properties`.
+    properties: MaterialProperties | None = None
 
     # -- index queries ------------------------------------------------------
 
@@ -553,7 +569,9 @@ class Material:
             sigma = 2.0 * math.pi * float(_freq_hz(lam)) * _EPS0_F_PER_M * (
                 2.0 * n_v * k_v
             )
-            return Medium(permittivity=eps_real, conductivity_s_per_m=sigma)
+            medium = Medium(permittivity=eps_real, conductivity_s_per_m=sigma)
+            medium._material = self            # where it came from (material_of)
+            return medium
         fit = self.lorentz_fit(band_um, **fit_kwargs)
         if fit.max_abs_n_error > 1e-3:
             warnings.warn(
@@ -636,7 +654,7 @@ class Material:
 
         eps_mean = float(np.mean(eps_target))
         const_err = float(np.max(np.abs(np.sqrt(eps_mean) - n_target)))
-        degenerate = LorentzFit(
+        degenerate = self._source_of(LorentzFit(
             material_name=self.name,
             band_um=(lo, hi),
             eps_inf=eps_mean,
@@ -644,7 +662,7 @@ class Material:
             resonance_frequency_hz=None,
             conductivity_s_per_m=sigma,
             max_abs_n_error=const_err,
-        )
+        ))
 
         def fit_at(lam0: float):
             w0 = 2.0 * math.pi * float(_freq_hz(lam0))
@@ -664,7 +682,7 @@ class Material:
                     f"pinned at {lam0} um over {band_um} um "
                     f"(eps_inf={eps_inf:.4f}, delta_eps={delta_eps:.4f})"
                 )
-            return LorentzFit(
+            return self._source_of(LorentzFit(
                 material_name=self.name,
                 band_um=(lo, hi),
                 eps_inf=eps_inf,
@@ -672,7 +690,7 @@ class Material:
                 resonance_frequency_hz=w0 / (2.0 * math.pi),
                 conductivity_s_per_m=sigma,
                 max_abs_n_error=err,
-            )
+            ))
 
         # negligible dispersion over the band: a pole would only cost engine
         # ADE state — return the constant medium outright
@@ -711,7 +729,7 @@ class Material:
             err, lam0, eps_inf, delta_eps, w0 = max(
                 (r for r in results if r[0] <= tol), key=lambda r: r[1]
             )
-            return LorentzFit(
+            return self._source_of(LorentzFit(
                 material_name=self.name,
                 band_um=(lo, hi),
                 eps_inf=eps_inf,
@@ -719,7 +737,7 @@ class Material:
                 resonance_frequency_hz=w0 / (2.0 * math.pi),
                 conductivity_s_per_m=sigma,
                 max_abs_n_error=err,
-            )
+            ))
 
         # no feasible pole (anomalous slope, ...) -> constant medium
         warnings.warn(
@@ -862,7 +880,7 @@ class Material:
         if dr is not None and dr[0] > 0.0:
             drude_poles = (DrudePole(plasma_frequency_hz=dr[0],
                                      linewidth_hz=dr[1]),)
-        fit = PoleFit(
+        fit = self._source_of(PoleFit(
             material_name=self.name,
             band_um=(lo, hi),
             eps_inf=float(max(eps_inf, 1.0)),
@@ -870,7 +888,7 @@ class Material:
             drude=drude_poles,
             max_abs_eps_error=0.0,
             max_rel_eps_error=0.0,
-        )
+        ))
         err = np.abs(fit.eps_model(lam) - eps_t)
         object.__setattr__(fit, "max_abs_eps_error", float(np.max(err)))
         object.__setattr__(
@@ -904,6 +922,42 @@ class Material:
             reference=reference,
             comments=comments,
         )
+
+    # -- properties beyond optics -------------------------------------------
+
+    def _source_of(self, fit):
+        """``fit`` with this material recorded as the one it was made from.
+        The medium the fit builds carries that on, so a reader of the medium
+        finds the material's properties without a second declaration."""
+        object.__setattr__(fit, "_material", self)
+        return fit
+
+    def with_properties(self, *, thermal=None, semiconductor=None, electrical=None) -> "Material":
+        """A copy of this material that carries the given property groups.
+
+        ``thermal`` is a ``ThermalProperties`` (thermal conductivity,
+        volumetric heat capacity, thermo-optic coefficient), ``semiconductor``
+        a ``SemiconductorProperties`` (the carrier models that apply to the
+        material, its intrinsic density and mobilities) and ``electrical`` an
+        ``ElectricalProperties`` (electrical conductivity, static
+        permittivity), all from ``photonhub.multiphysics``.
+        Every number in them is a ``CitedValue``: the value with its source.
+        A group that is not given is kept, so one call adds or replaces one
+        group. The optical data is unchanged and this material is not
+        modified. A medium built from the copy refers to the copy.
+
+        >>> from photonhub.multiphysics import CitedValue, ThermalProperties
+        >>> film = my_film.with_properties(thermal=ThermalProperties(
+        ...     dn_dt_per_k=CitedValue(my_dn_dt, "in-house measurement, 2026-05", "300 K, 1550 nm")))
+        """
+        kept = self.properties if self.properties is not None else MaterialProperties()
+        groups = MaterialProperties(
+            thermal=kept.thermal if thermal is None else thermal,
+            semiconductor=kept.semiconductor if semiconductor is None else semiconductor,
+            electrical=kept.electrical if electrical is None else electrical)
+        if self.properties is None and groups == kept:
+            groups = None                      # nothing given, nothing carried: the same material
+        return replace(self, properties=groups)
 
     def __repr__(self) -> str:  # pragma: no cover - cosmetic
         lo, hi = self.valid_range_um
@@ -1434,3 +1488,13 @@ def __getattr__(name):
         )
         return globals()[replacement]
     raise AttributeError(f"module 'photonhub.materials' has no attribute {name!r}")
+
+
+# --- properties beyond optics -----------------------------------------------
+# The property groups of the built-in entries (thermal, semiconductor) have
+# one home, the table ``LIBRARY`` of ``_material_properties``, by entry name.
+# An entry the table does not name carries none.
+for _entry in MATERIALS.values():
+    if _entry.name in LIBRARY:
+        object.__setattr__(_entry, "properties", LIBRARY[_entry.name])
+del _entry

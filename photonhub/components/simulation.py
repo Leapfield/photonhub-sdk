@@ -1145,7 +1145,9 @@ class Simulation(FrozenModel):
             if float(mat.k(wlen0)) > 0.0:
                 raise ValueError(f"{mat.name} absorbs at {wlen0:.4g} um; a Background carries no conductivity, "
                                  "give ph.Background(permittivity=...)")
-            object.__setattr__(self, "background", Background(permittivity=float(mat.n(wlen0)) ** 2))
+            background = Background(permittivity=float(mat.n(wlen0)) ** 2)
+            background._material = mat            # the entry it was resolved from (material_of)
+            object.__setattr__(self, "background", background)
         import dataclasses as _dc
         ports = tuple(_dc.replace(pp, medium=pp.medium.medium(wlen_um=wlen0))
                       if isinstance(pp, Port) and is_material(pp.medium) else pp for pp in self.ports)
@@ -2223,7 +2225,10 @@ class Simulation(FrozenModel):
                     and not v.poles and not v.drude
                     and v.permittivity_xyz is None and not v.pec
                     and v.permittivity_data is None):
-                return Background(permittivity=v.permittivity)
+                background = Background(permittivity=v.permittivity)
+                from .._material_properties import material_of   # tolerates a medium from an old pickle
+                background._material = material_of(v)   # a library medium's entry goes with it
+                return background
             raise ValueError(
                 "background must be a homogeneous non-dispersive dielectric "
                 "(ph.Background); this Medium carries conductivity, poles, "

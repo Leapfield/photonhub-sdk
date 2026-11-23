@@ -11,7 +11,8 @@ from typing import Annotated, Any, Literal, Optional, Tuple, Union
 
 import warnings
 
-from pydantic import AliasChoices, Field, PlainValidator, ValidationInfo, field_validator, model_validator
+from pydantic import (AliasChoices, BaseModel, Field, PlainValidator, PrivateAttr, ValidationInfo, field_validator,
+                      model_validator)
 from pydantic.json_schema import SkipJsonSchema
 
 from .base import AxisName, FrozenModel, NonNegativeUm, PositiveUm, Vec3Um
@@ -79,7 +80,7 @@ class PermittivityArray(FrozenModel):
     Schema 1.22 adds ``coords_um``, which places the nodes by their own
     coordinates (any geometry; constant extrapolation beyond the outermost
     node), and a per-node ``conductivity_s_per_m``. Build those with
-    :func:`photonhub.perturbed_medium` from an imported map.
+    :func:`photonhub.mapped_medium` from an imported map.
     CPU solver only in this release: a GPU run carrying custom media is
     refused before it starts."""
 
@@ -203,6 +204,20 @@ class Medium(FrozenModel):
     # permittivity_xyz, subpixel off (Simulation auto-flips), CPU solver
     # only. None omitted from the wire (byte-back-compat).
     permittivity_data: Optional["PermittivityArray"] = None
+    # The materials-library entry this medium was resolved from
+    # (``Material.medium``, a fit's ``.medium``), or None for a medium built by
+    # hand or read from a file. Client-side only: a private attribute is in no
+    # dump, no schema and no wire document, and the hash reads fields alone.
+    # Read it with ``photonhub._material_properties.material_of``.
+    _material: Optional[Any] = PrivateAttr(default=None)
+
+    def __eq__(self, other) -> bool:
+        """Two media are equal when they are of one type and their fields
+        are equal: the library material a medium was resolved from does not
+        take part."""
+        if not isinstance(other, BaseModel):
+            return NotImplemented
+        return type(self) is type(other) and self.__dict__ == other.__dict__
 
     @model_validator(mode="after")
     def _aniso_rules(self) -> "Medium":

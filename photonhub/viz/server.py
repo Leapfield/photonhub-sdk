@@ -250,12 +250,16 @@ def create_app(result_dir: Optional[str | Path] = None,
                launch_token: Optional[str] = None,
                shutdown_callback: Optional[Callable[[], None]] = None,
                release_identity: Optional[dict] = None,
-               notebook_enabled: bool = False):
+               notebook_enabled: bool = False,
+               simulation=None,
+               inspection_only: bool = False):
     """Build the FastAPI app. The loaded bundle lives in a mutable holder so the UI
     can open a different result dir without restarting; ``result_dir`` is optional —
     the app launches empty (Open a bundle or use Preview). If ``ui_dir`` is given the
     built web UI is served at ``/`` (same-origin with the API, for the packaged
-    desktop app); otherwise ``/`` is a headless info page."""
+    desktop app); otherwise ``/`` is a headless info page. ``simulation`` seeds
+    a settings snapshot without a solver run. ``inspection_only`` disables all
+    HTTP mutations for the SDK's browser inspector."""
     from contextlib import asynccontextmanager
 
     from fastapi import Body, FastAPI, HTTPException, Request
@@ -459,7 +463,14 @@ def create_app(result_dir: Optional[str | Path] = None,
     @asynccontextmanager
     async def lifespan(_app):
         yield
-        notebook_kernel.close()
+        if notebook_kernel is not None:
+            notebook_kernel.close()
+        if inspection_only:
+            # Framework route/schema caches may outlive the server object.
+            # Release user snapshots and result arrays when the viewer stops.
+            state["preview"] = None
+            state["result"] = (None, None, None)
+            modal_result_cache.clear()
         # Uvicorn SIGTERM/Ctrl-C and Electron's parent-watch path all converge
         # here. Ask the shared process layer to terminate/kill phsolver, then
         # keep the sidecar alive long enough for that worker to reap its child.
@@ -488,6 +499,19 @@ def create_app(result_dir: Optional[str | Path] = None,
         Header-free local clients remain usable in source/browser launches;
         Electron-owned launches are wrapped by the capability middleware.
         """
+        if inspection_only:
+            path = request.url.path
+            local_read = path in {
+                "/api/health", "/api/session", "/api/scene", "/api/eps",
+                "/api/preview/status", "/api/preview/scene", "/api/preview/eps",
+                "/api/result/checks", "/api/result/spec", "/api/ports/modal",
+            } or path.startswith("/api/monitor/")
+            # Even GET /api/cloud/status and /api/cloud/jobs make authenticated
+            # remote requests. An SDK snapshot exposes only its local data.
+            if (request.method.upper() not in {"GET", "HEAD", "OPTIONS"}
+                    or (path.startswith("/api/") and not local_read)):
+                return JSONResponse(
+                    {"detail": "The SDK browser inspector is read-only"}, status_code=403)
         if request.method.upper() not in {"GET", "HEAD", "OPTIONS", "TRACE"}:
             origin = request.headers.get("origin")
             if origin:
@@ -625,7 +649,7 @@ def create_app(result_dir: Optional[str | Path] = None,
                 409, "stale result revision — the open bundle changed")
 
         def evict_sim_cache() -> None:
-            sim_path = data.output_dir / "sim.json"
+            sim_path = getattr(data, "_h5_path", None) or data.output_dir / "sim.json"
             service._SIM_CACHE.pop(str(sim_path.resolve()), None)
 
         def external_source(value) -> Path:
@@ -639,14 +663,12 @@ def create_app(result_dir: Optional[str | Path] = None,
 
         def external_input_paths(value, selected_names) -> tuple[Path, ...]:
             """Files whose bytes determine an external modal decomposition."""
-            paths = [
-                external_source(value),
-                value.output_dir / "sim.json",
-            ]
-            # HDF5 embeds both the manifest and every monitor array in the one
+            paths = [external_source(value)]
+            # HDF5 embeds the input, manifest and every monitor array in the one
             # source file. Raw bundles store selected arrays beside the
-            # manifest and must bind each one independently.
+            # input/manifest and must bind each one independently.
             if getattr(value, "_h5_path", None) is None:
+                paths.append(value.output_dir / "sim.json")
                 names_set = set(selected_names)
                 for item in value.manifest.get("monitors", []):
                     if (not isinstance(item, dict)
@@ -744,10 +766,7 @@ def create_app(result_dir: Optional[str | Path] = None,
                 # check so a replaced blob can never be recomputed through the
                 # old object's DataArray cache.
                 source_path = external_source(data)
-                base_paths = (
-                    source_path,
-                    data.output_dir / "sim.json",
-                )
+                base_paths = external_input_paths(data, ())
                 base_before = external_identities(base_paths)
                 numerical_data = service.load_result(source_path)
                 if external_identities(base_paths) != base_before:
@@ -906,6 +925,14 @@ def create_app(result_dir: Optional[str | Path] = None,
         raise HTTPException(422, detail=detail)
 
     def _workspace_payload(pv: dict):
+        payload = service.sim_payload(pv["sim"])
+        if inspection_only:
+            # The execution wire omits an explicit CPU dft_shutoff=0 for
+            # compatibility. Inspection must display the user's saved setting.
+            sim = pv["sim"]
+            payload["spec"] = sim.model_dump(
+                mode="json", by_alias=True, exclude_none=True,
+                exclude=sim._wire_exclude(saved=True))
         return {
             "path": pv.get("path") or "",
             "mtime": pv.get("mtime", 0.0),
@@ -915,7 +942,7 @@ def create_app(result_dir: Optional[str | Path] = None,
             "external_change": bool(pv.get("external_change", False)),
             "warnings": list(pv.get("warnings", [])),
             "starter": pv.get("starter"),
-            **service.sim_payload(pv["sim"]),
+            **payload,
         }
 
     def _assert_no_stale_mode_sources(sim) -> None:
@@ -1592,7 +1619,12 @@ def create_app(result_dir: Optional[str | Path] = None,
             raise HTTPException(424, str(exc))
         if solver is None:
             raise HTTPException(
-                424, "phsolver binary not found; build the engine or set PHOTONHUB_SOLVER")
+                424, "phsolver binary not found. Set PHOTONHUB_SOLVER to an "
+                "installed solver, record one with `photonhub install-solver` or "
+                "`photonhub link-solver <path>`, or put phsolver on PATH. The "
+                "headless solver archive ships for macOS 14 or later on Apple "
+                "Silicon and Linux x86-64, by invitation. Request an invitation "
+                "at https://leapfield.ai/#request.")
         with tempfile.TemporaryDirectory(prefix="photonhub-preflight-") as td:
             spec_path = Path(td) / "sim.json"
             spec_path.write_text(sim.to_wire_json() + "\n", encoding="utf-8")
@@ -1942,17 +1974,21 @@ def create_app(result_dir: Optional[str | Path] = None,
             return None
         return data, service.session(data, result_id, run_id=run_id)
 
-    notebook_kernel = NotebookKernel(
-        WorkbenchHooks(
-            get_spec=_notebook_get_spec,
-            apply_spec=_notebook_apply_spec,
-            run_local=_notebook_run_local,
-            cancel_active_run=_notebook_cancel_active_run,
-            get_result=_notebook_get_result,
-        ),
-        persist_path=ledger.root / "workbench-notebook.json",
-        execution_available=True,
-    )
+    notebook_kernel = None
+    if not inspection_only:
+        # Inspectors cannot access notebook routes. Avoid creating its idle
+        # worker and atexit hook, including when listener binding later fails.
+        notebook_kernel = NotebookKernel(
+            WorkbenchHooks(
+                get_spec=_notebook_get_spec,
+                apply_spec=_notebook_apply_spec,
+                run_local=_notebook_run_local,
+                cancel_active_run=_notebook_cancel_active_run,
+                get_result=_notebook_get_result,
+            ),
+            persist_path=ledger.root / "workbench-notebook.json",
+            execution_available=True,
+        )
 
     def _notebook_op(operation):
         try:
@@ -2735,6 +2771,7 @@ def create_app(result_dir: Optional[str | Path] = None,
 
     def _start_cloud_run_locked(payload: dict):
         from .. import cloud as cloud_web
+        from ..cloud._spend_lock import SpendLocked, require_spend_unlocked
 
         sim, canonical_sha = _cloud_sim(payload.get("spec"))
         token = payload.get("preflight_token")
@@ -2784,6 +2821,14 @@ def create_app(result_dir: Optional[str | Path] = None,
             if _quote_expired(accepted):
                 record["consumed"] = True
                 raise HTTPException(409, "cloud quote expired; request a new quote")
+            # The last refusal before the quote is consumed and the
+            # duplicate-charge guard is persisted: under the spend lock the
+            # submission below is refused locally, and that must not be kept
+            # as a submission of unknown outcome. The quote stays usable.
+            try:
+                require_spend_unlocked("the Workbench cloud run")
+            except SpendLocked as exc:
+                raise HTTPException(403, str(exc)) from None
             # Consume before any network write.  If the POST outcome is
             # ambiguous, retrying this token could create a duplicate paid job.
             record["consumed"] = True
@@ -2843,6 +2888,22 @@ def create_app(result_dir: Optional[str | Path] = None,
                 raise cloud_web.CloudError("cloud submission returned no usable job id")
             cloud_job["id"] = job_id
             cloud_job["unresolved_submission"] = False
+        except SpendLocked as exc:
+            # The spend lock appeared after the check above. The refusal is
+            # local and certain: nothing was sent, so this is not a
+            # submission of unknown outcome. The quote is handed back and
+            # the record no longer blocks the next submit.
+            with cloud_lock:
+                state["cloud_submit_in_progress"] = False
+                record["consumed"] = False
+                cloud_job.update({
+                    "id": None, "status": "failed", "download_status": "failed",
+                    "error": str(exc), "finished_at": time.time(),
+                    "unresolved_submission": False,
+                })
+                state["cloud_job"] = cloud_job
+                _persist_cloud_job(cloud_job)
+            raise HTTPException(403, str(exc)) from None
         except Exception as exc:
             ambiguous_id = getattr(exc, "job_id", None)
             with cloud_lock:
@@ -3033,7 +3094,8 @@ def create_app(result_dir: Optional[str | Path] = None,
                 409, "Workbench does not have the immutable submitted simulation "
                      "for this history job; reopen the task that submitted it")
         try:
-            handle = cloud_web.resume(job_id)
+            # quiet: the sidecar's stderr is a log, and the UI polls status
+            handle = cloud_web.resume(job_id, quiet=True)
         except Exception as exc:
             raise HTTPException(_cloud_error_status(exc), str(exc))
         resumed = {
@@ -3573,6 +3635,9 @@ def create_app(result_dir: Optional[str | Path] = None,
             }) from exc
         except (ImportError, KeyError, RuntimeError, ValueError) as exc:
             raise HTTPException(400, str(exc)) from exc
+
+    if simulation is not None:
+        _set_workspace(simulation)
 
     # Serve the built UI at / (packaged app, same-origin), else a headless info page.
     if ui_dir and Path(ui_dir).is_dir():

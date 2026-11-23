@@ -357,8 +357,10 @@ def run(samples, build, *, path, measure=None, cloud=False, retry_failed=False,
                 data = result
                 if data is None:
                     if store.jobs[digest]["backend"] == "cloud":
+                        # quiet: the study draws its own per-job lines
                         data = cloud_module.resume(store.jobs[digest]["job_id"],
-                                                   simulation=row["sim"]).result()
+                                                   simulation=row["sim"],
+                                                   quiet=True).result()
                     else:
                         data = RunResult(store.path / "runs" / group["job"],
                                          simulation=row["sim"])
@@ -386,7 +388,8 @@ def run(samples, build, *, path, measure=None, cloud=False, retry_failed=False,
             old = store.jobs[digest]
             try:
                 data = cloud_module.resume(old["job_id"], simulation=group["sim"],
-                                           wait_timeout_s=wait_timeout_s).result()
+                                           wait_timeout_s=wait_timeout_s,
+                                           quiet=True).result()
                 status, error = "succeeded", ""
             except (SolverRunError, CloudJobTimeout, CloudError, SimulationMismatchError) as exc:
                 data = None

@@ -5,6 +5,303 @@ The desktop application and the solver engine share this version number.
 
 ## Unreleased
 
+## 0.1.8 (2026-11-22)
+
+- **Sign in once with `photonhub login`.** The command shows a short code;
+  approve it in a browser on any device, such as a phone, and this computer
+  is signed in. `ph.cloud` then needs no key. When a local solver is
+  installed, its offline license is activated and renews itself while you
+  use it, including the first run of a newly installed solver version;
+  without one, the license is set up at your first local run, so signing in
+  for the cloud alone does not start a local trial. `photonhub whoami` shows
+  the account, its local CPU plan (education, or paid, trial or closed test
+  with its end date) and the license expiry, without contacting the service.
+  `photonhub logout` revokes the sign-in's credentials, signs out on the
+  service and frees this computer's solver installation, unless Workbench is
+  still signed in on it, and says which step failed if one did; when the
+  system keyring holding the sign-in is locked it changes nothing and asks
+  you to unlock it and run it again. The sign-in is kept in the system
+  keyring when the new `photonhub[license]` extra finds one, otherwise in a
+  file readable only by you. `PHOTONHUB_API_KEY` and `PHOTONHUB_URL` still
+  take priority, so CI and clusters keep their scoped keys. New `photonhub
+  license activate`, `renew`, `status` and `deactivate` commands manage the
+  license directly; the `--service` of `activate`, `renew` and `deactivate`
+  defaults to the last service used, then the signed-in service, then the
+  production service. A license folder that cannot be read blocks local runs
+  with a message that says so. The sign-in renews itself safely when a
+  renewal is interrupted: a first Ctrl-C, a dropped connection or a service
+  error lets the renewal finish, and when that is not possible the SDK says
+  how many seconds are left to complete it by using it again. After that, a
+  key or local solver credential that still works keeps working, and a use
+  that needs a new one asks you to run `photonhub login`; a cloud call whose
+  key expired while the local credential still works gets that message, and
+  local runs go on. `photonhub logout` signs this computer out before it
+  contacts the service: this computer's solver license goes first, then the
+  saved sign-in and its credentials, so the service being unreachable,
+  Ctrl-C, a dropped connection or, on Linux and macOS, a closed terminal
+  cannot leave them behind. Only a record of the unfinished sign-out is
+  kept; running `photonhub logout` again once online finishes it, and
+  earlier ones kept beside it, while `photonhub logout --local` forgets them
+  without contacting the service and does not free the installation. With
+  no saved sign-in, either command also removes a license no sign-in holds
+  any more, such as one an interrupted sign-out left, and keeps one that
+  `photonhub license activate` made with a scoped credential such as
+  `PHOTONHUB_LOCAL_SOLVER_TOKEN` and that nothing has replaced since, saying
+  how to remove it. A logout of a saved sign-in removes any license, that one
+  included. On
+  Windows, closing the console ends the process at once, and Ctrl-C takes
+  effect only when the request in flight answers or times out. A Python
+  process already running keeps the cloud key it read until the service
+  confirms the sign-out, which ends that key. `photonhub whoami` says when a
+  sign-out is not yet confirmed, and `photonhub login` says when it could
+  not finish one.
+- **Workbench and `photonhub login` sign out separately.** Signing out of
+  Workbench keeps the local solver license while `photonhub login` is signed
+  in on the same computer, and frees the computer's installation when it is
+  not, also after its short-lived access token has expired. Workbench no longer shows local solver credentials to copy; use
+  `photonhub login` for Python and terminal use. When the local solver needs
+  a paid plan, a trial or paid plan has ended or an education check is
+  pending, Workbench says so and points to the Account page of the account
+  portal. Workbench's Account dialog shows the same local CPU plan as
+  `photonhub whoami` (education, or paid, trial or closed test with its end
+  date), or says it is unknown until the next license renewal.
+
+- **Every port and the reflection in one adjoint solve.**
+  `ph.MultiPortModeTransmission` reads the modal power of any number of
+  output ports, and with `reflection=True` the reflection at the input port,
+  at one or several frequencies from one forward run, as a matrix `P[port,
+  frequency]` normalized by the incident amplitude. Its figure of merit is
+  `ph.PortPowerMerit` (a softmin, mean or sum of the ports to maximize,
+  minus `ph.PowerHinge` penalties that cost a weight per dB above a
+  threshold, such as crosstalk or reflection over -40 dB) or your own
+  function of `P` returning `(F, dF/dP)`. The gradient takes one forward and
+  one adjoint solve whatever the number of ports and frequencies, in
+  `value_and_gradient`, `parametric_value_and_gradient` and
+  `subpixel_value_and_gradient`, so also in every `multi_case` function:
+  through, crosstalk and reflection of three fabrication corners at three
+  wavelengths cost 6 solves instead of one forward and one adjoint per
+  port. Read the incident amplitudes and the reflection background from one
+  run without the design (`reference_incident_amplitudes`,
+  `reference_reflection_amplitudes`) and pass them as `incident_amplitudes`
+  and `reflection_background`. With one output port, no reflection and the
+  same reduction (`PortPowerMerit` defaults to the softmin,
+  `BroadbandModeTransmission` to the mean) it is
+  `BroadbandModeTransmission`, gradient for gradient.
+
+- **One figure of merit over several simulations, for shapes that survive
+  fabrication.** `ph.SimulationCase` describes one simulation of a design
+  (its scene, design region, objective, rendering of the shared parameters
+  and run settings), and `ph.multi_case_value_and_gradient` returns
+  `F = R(J_1, ..., J_m)` over the cases and `dF/dp`, one forward and one
+  adjoint solve per case. `R` is `"mean"`, `"sum"` or `"softmin"` as in
+  `BroadbandModeTransmission`, `"softmax"` for a worst case while
+  minimizing, or your own function, weighted by each case's `weight`; the
+  cases may differ in wavelength, thickness or objective.
+  `ph.optimize_multi_case` optimizes it (L-BFGS-B or Adam, a penalty applied
+  once, every case's history kept), and with `checkpoint="run.jsonl"` it
+  writes each case's result as it finishes, so after a crash the same call
+  replays the run from the file without solving and carries on (one run
+  writes a file at a time, and the file names the SDK and solver that
+  started it). `WidthProfile(bias_um=...)` and `PolygonProfile(bias_um=...)`
+  render fabrication corners with exact gradients: every edge in the design
+  region moved out by the bias (a true normal offset for a polygon, which
+  warns where the bias grows a corner sharper than 60 degrees: the offset
+  then carries the tip far beyond the bias, where fabrication rounds it).
+  Structures outside the design region, such as
+  access guides, are yours to bias, and with subpixel averaging off they
+  move by whole cells only, so pick a mesh on which the bias is a whole
+  number of cells. On a 3D crossing rendered with `WidthProfile` (uniform
+  0.044 um mesh, subpixel averaging off, no dispersion, PML 6 cells, 3000
+  fixed steps) the gradient of the softmin over three corners, edges offset
+  by -10, 0 and +10 nm, agrees with central differences of real solves to
+  1.2e-4 relative L2, below the differences' own resolution (their last
+  self-change, 4.1e-4); the largest single-parameter error is 6.5e-4. The
+  `PolygonProfile` bias is checked only against differences of its
+  rendering, not by solves.
+
+- **Shape gradients with subpixel smoothing on.** `ph.subpixel_value_and_gradient`
+  returns an objective and its gradient with respect to box face positions
+  from a forward and an adjoint solve that both run with
+  `subpixel=True, subpixel_method="volume"`, so the gradient is that of the
+  volume-smoothed model you can verify the design with (the default method
+  is `contour`), instead of the subpixel-off pixels of `value_and_gradient`.
+  The design is a set of boxes of one material: `ph.BoxWidthProfile` draws
+  a guide whose width varies along one axis as a run of boxes (widths
+  interpolated from a few controls, an optional thickness parameter and a
+  fabrication `bias_um`), and `ph.BoxDesign` takes any map from parameters
+  to box faces. Every face is smoothed at its sub-cell position, so any
+  sub-cell bias moves the result continuously, where the subpixel-off
+  staircase changes only when a face crosses a grid sample, and then as a
+  jump. It works with `ModeTransmission`,
+  `BroadbandModeTransmission`, `ModePower` and `PointIntensity`, returns a
+  `ParametricGradientResult` (`ph.SubpixelGradientResult`), runs on the CPU
+  on a uniform mesh, and refuses before any solve a scene it cannot
+  differentiate exactly, such as another material, or a polygon or
+  cylinder whose bounding box comes within one cell of a moving face. A
+  face exactly on a half-cell plane (whole-cell widths about a guide
+  centred on a grid node put every width face there) leaves the objective
+  with no derivative; the gradient then takes the mean of the two
+  one-sided slopes and warns. `ph.subpixel_finite_difference_check`
+  compares it with real solves: on a small 3D junction (0.044 um uniform
+  mesh, volume smoothing, non-dispersive silicon in oxide, six PML layers
+  on every axis, 3000 fixed steps, no early stop) the gradient of nine
+  parameters agreed with central differences to 5e-5 (relative L2) at the
+  finest of three steps (0.008, 0.004 and 0.002 um), which contract as a
+  second-order difference should, and to 3e-5 for a three-frequency
+  objective.
+- **Fabrication corners with subpixel smoothing on.** `ph.subpixel_case`
+  makes one fabrication corner of a box design (for example
+  `dataclasses.replace(profile, bias_um=dy)`) a `SimulationCase`, so
+  `multi_case_value_and_gradient`, `multi_case_finite_difference_check` and
+  `optimize_multi_case` reduce several volume-smoothed corners (a smooth
+  worst case with `softmin`, or the mean) and checkpoint them like any
+  other case; two corners never share a stored evaluation, and the
+  finite-difference check reads each perturbed point from one forward solve
+  and warns, naming the corner, when its step reaches a corner's kink. Existing density cases and their
+  checkpoint files are unchanged. On a small 3D junction (0.044 um uniform
+  mesh, volume smoothing, non-dispersive silicon in oxide, six PML layers on
+  every axis, 3000 fixed steps, no early stop) three corners at -11, 0 and
+  +11 nm agreed with central differences of real solves to 2e-5 (softmin)
+  and 4e-5 (mean) relative L2 at the finest of steps 0.008, 0.004 and
+  0.002 um, which contract as a second-order difference should.
+- **Multiphysics preview, opt-in: heaters, reverse-biased junctions and the
+  modes they shift.** `from photonhub import multiphysics as mp` loads a new
+  package that works on the simulation you already have; a bare
+  `import photonhub` does not load it. `mp.CrossSection(sim, port=...)`
+  takes the plane of a port, or any plane, with the simulation's structures
+  as named regions on its mesh lines, plus extra structures the optics never
+  sees, such as a heater above the cladding. On it, `mp.HeatProblem` solves
+  the steady temperature of `mp.Heater` and `mp.HeatSink` roles, and
+  `mp.JunctionProblem` the p-n junction of `mp.Doping` regions between two
+  contacts at reverse bias (a forward bias is refused). `mp.thermo_optic`
+  and `mp.carrier_plasma` turn a temperature or a carrier density, solved or
+  imported with `mp.Field.from_map`, into an `mp.IndexChange`, and
+  `mp.mode_shift` gives the complex change of a mode's effective index to
+  first order. Three recipes chain these steps. `mp.PhaseShifter` gives a
+  heater's phase over a power sweep, its power for a pi shift and its time
+  constant. `mp.DepletionModulator` gives, over bias, V_pi L, the loss the
+  carriers add, the junction's capacitance and an RC bandwidth estimate
+  from the series resistance. `mp.Photodetector` adds a field monitor and
+  flux planes to one FDTD run and reads the absorbed power, the generation
+  rate and an upper bound on the responsivity. `mp.solve(...)` runs a
+  problem or a recipe and raises `mp.CheckFailedError`, with the result
+  attached, when one of its checks fails (residual, heat or energy balance,
+  contacts). A phase shifter's or a modulator's result writes a circuit
+  model, one JSON document, with `to_model()`. The heat and junction solves
+  and the mode readout run on your computer's CPU. A detector's optical run
+  is an ordinary FDTD run: `mp.solve` runs it on the local solver, or run
+  the recipe's `simulation` on the cloud and pass the result to its `read`.
+  Materials now carry properties beyond optics, each value with its source
+  (`mp.CitedValue`). The library gives silicon and silica their thermo-optic
+  coefficients and silicon its carrier-plasma fits;
+  `Material.with_properties` adds the rest, such as the thermal
+  conductivity, the intrinsic carrier density, the mobilities and the static
+  permittivity, which a solve asks for by region when one is missing. A
+  detector's absorbed fraction follows the solver's sampling of the
+  absorber's loss, which is not smoothed at its faces, so it can change with
+  the mesh and with where the faces fall in a cell. It is not yet shown
+  converged: check it on a finer mesh and with the absorber shifted by part
+  of a cell. The library has no germanium absorption data (its germanium
+  entry is lossless, for the mid-infrared), so give a detector's absorbing
+  material yourself. There is no guide, gallery example or API reference
+  page yet; the package's docstrings describe every step.
+- **A cloud run shows what it is doing while you wait.** `ph.cloud.run`,
+  `run_quoted` and `resume` now print a one-line live status on stderr (the
+  job id, then queued, requesting and starting the GPU machine, preparing,
+  solving, collecting and downloading the results, and the total time; the
+  machine stages appear once the service reports them), redrawn in place in
+  a terminal or a notebook; pass `quiet=True` to turn it off. A finished
+  job is also noticed within about 5 s instead of up to 15 s
+  (`poll_backoff_max_s` now defaults to 5, or to `poll_interval_s` when
+  that is longer).
+- **Featured scenes on a graded mesh land on the device.** `export_scene`
+  wrote a field plane recorded on a graded mesh as if its samples were
+  evenly spaced, so in the 3D figure the field drifted off the guides
+  wherever the cells changed size (by up to about 0.5 um at a coupler's port
+  bends). The plane is now resampled onto an even grid, at its finest cell
+  (at most 2048 samples an axis), before it is written.
+- **Field plots keep the field visible inside thin guides.** On a plane
+  whose features are only a few points wide on the page (0.5 um guides
+  across a 44 um coupler), the material outline drawn by `plot_field` on
+  both edges of a guide covered the field inside it. The outline now thins
+  to the narrowest feature as drawn, down to a hairline, and the legend
+  swatch follows; planes with wide features keep the full outline.
+- **Far fields through a substrate.** A closed `FarFieldMonitor.box` may now
+  cross planar layers (`Box` structures that span the whole domain along two
+  axes: a substrate under a cladding, a film on a substrate), or sit in one
+  of them. The build records the stack in the run's recipe, and
+  `far_field(data, "box", ...)` projects the box into both outer half
+  spaces, the light beyond the critical angle in the denser one included,
+  each direction read with its own half space's index (`FarField.n_medium`
+  is then one index per frequency and point). A box across an interface
+  was refused before ("faces in different media"), and an open box or
+  plane over a substrate read the pattern 13.5 to 21.6 % of the peak off
+  within 30 degrees. For a dipole 0.48 um above a substrate of index 1.45
+  (vacuum above, lambda0 = 1 um, a box 1.24 um wide reaching 0.21 um into
+  the substrate, uniform mesh, subpixel averaging on the planar interface,
+  no dispersion, PML one substrate wavelength, at most 100 periods) the
+  solver's fields read each half space within 0.41 / 0.17 / 0.095 % of its
+  own peak at 20 / 30 / 40 cells per substrate wavelength (worst over x, z,
+  tilted and circular sources, the light near the critical angle
+  included), and the far-field total is within 0.07 % of the Sommerfeld
+  decay rate. On the dipole's exact fields the projection's own error is
+  within 0.49 % at 20 cells over substrates of index 1.45, 2.0 and 3.5, for
+  a box scaled to the substrate wavelength (1.24, 0.90 and 0.51 um wide,
+  reaching 0.3 substrate wavelengths into the substrate and 0.9 above the
+  dipole), and 0.34 % through a film, falling with the square of the cell.
+  A wider box reads worse at a given mesh: over index 3.5 at 20 cells, on
+  exact fields, the x dipole's error in the substrate (the worst of the x
+  and z dipoles and both half spaces) is 0.26 to 0.30 % for a box 0.51 um
+  wide and 0.85 to 0.95 % for one 1.24 um wide, over boxes reaching 0.09 to
+  0.3 um into the substrate and 0.26 or 0.62 um above the dipole; the 1.24
+  um box reads 0.23 to 0.24 % at 40 cells. The far field holds what reaches
+  the far zone: power guided along a layer between the outer media is not
+  in `radiated_power`. Whether a box crosses an interface is judged on its
+  surface: a face within 2 cells of an interface outside the box is read,
+  with a warning. Refused through layers: `n_medium`, `exact=True` and
+  Cartesian targets; an open box across an interface; a box face normal to
+  the layers within 2 cells of an interface it crosses; a layer inside the
+  box thinner than 2 cells; a structure of another medium than the layers'
+  across a face, or where the stack claims a layer outside the box (a patch
+  of a layer's own medium is no mismatch); layers along more than one
+  axis; lossy, anisotropic, PEC, metal (Re eps <= 0) or custom
+  (`permittivity_data`) layers, or a layer of index below 1; an interface
+  inside the absorbing layers; periodic, Bloch, PEC or PMC boundaries
+  along the layers and a symmetry plane normal to them. A box in one layer
+  whose stack cannot be read for one of these reasons is projected into its
+  own medium as before, with one warning naming the cause. An open box, a
+  plane and a box with no planar layer around it project as before, bit
+  for bit. An SDK without this change (0.1.7 and earlier) cannot read a
+  result holding such a recipe: it warns and restores none of the run's
+  client state (the user frame, declared ports, the symmetry planes and the
+  far-field recipes alike), then finds the box's faces by their names and
+  projects them into vacuum; read such results with this SDK.
+- **A closed far-field box in one layer now sees the layers around it.** A
+  closed `FarFieldMonitor.box` wholly in the cladding over a substrate (or
+  in any one planar layer) was projected into its own medium as if that
+  filled all space. The substrate's reflection of the enclosed source is
+  sourced outside the box and cancels from such a projection, so
+  `far_field` gave the source's pattern in a uniform medium and read the
+  lower half space in the box's medium: for a dipole 1.21 um above a
+  substrate of index 1.45 (vacuum above, lambda0 = 1 um, a box 0.97 um wide
+  and 0.72 um clear of the substrate, 20 cells per substrate wavelength,
+  exact fields) 65 % of the peak off above and 83 % below, with no warning.
+  It now projects through the stack (0.32 / 0.31 % there): far fields of
+  such boxes change. A box beside a layer the projection cannot read keeps
+  the old result, with a warning. Such a box now refuses `n_medium=`,
+  `exact=True` and Cartesian targets, as a box across the layers does,
+  since each would ignore the layers; the one-medium projection stays
+  available from its faces, `far_field(data, "", faces=
+  sim.far_field_monitors["box"], n_medium=...)`. A result 0.1.7 recorded
+  for such a box keeps its one-medium recipe: reloaded here it projects as
+  recorded, with a warning to re-run it, which gives the projection through
+  the layers.
+- **Local browser inspection from Python.** `ph.view(sim)` opens a read-only
+  snapshot of a simulation; `ph.view(result)` or `ph.view(path)` opens recorded
+  results or saved settings. The optional `viewer` extra supplies the local
+  server dependencies. Wheels and source archives include the compiled UI, so
+  users need neither a desktop installer nor Node.js. Inspection does not run
+  the solver or change saved inputs/results.
 - **Output size estimates now equal the solver's output.**
   `cost_estimate().output_bytes` and the monitor output-size check now give
   the bytes the solver writes for a full-duration run (an early stop writes
@@ -20,6 +317,59 @@ The desktop application and the solver engine share this version number.
   follows the same count. The cloud service computes the estimate with its
   own copy of the SDK, so its result limit changes only after the service is
   redeployed with this release.
+- **No solver found: the messages point at the solver archive, not a cmake
+  source build.** `run_local`, the browser UI's engine check and the agent
+  issue codes `solver-not-found` and `engine-unavailable` now say how to point
+  the SDK at an installed solver, that the archive for macOS 14 or later on
+  Apple Silicon and Linux x86-64 comes by invitation, and where to request
+  one (https://leapfield.ai/#request).
+- **A spend lock for shells that must not start cloud jobs.** While the
+  environment variable `PHOTONHUB_SPEND_LOCK` is set, whatever its value,
+  the cloud client starts no billed job: `ph.cloud.run`, `submit`,
+  `run_quoted`, `submit_quoted`, `Batch.run`, a cloud study and the
+  Workbench Run dialog raise `CloudError` (the dialog shows the reason)
+  before anything is submitted, and nothing is charged. Quotes, account and
+  job status, result downloads, `resume`, a new API key and cancel keep
+  working, so a running job can still be watched, collected and stopped.
+  Use it in an automation or a shared terminal that should never spend. If
+  you never set the variable, nothing changes.
+- **Scattering cross sections divide by the incident wave's intensity in
+  its own medium.** `FarField.cross_section()` took the plane wave's
+  intensity from the medium each direction was projected into, but a
+  `TFSFBox` launches its wave in the simulation's background, where the box
+  sits. Read in another medium, the cross section came out
+  `n_background / n_medium` of its value: a far-field plane in an index-1.45
+  substrate under vacuum read 1/1.45 of it (31 % low), and so did the
+  substrate's half space of a closed box projected through the layers, whose
+  cross section integrated over the sphere then missed `radiated_power /
+  I_inc`. The default is now `|E0|^2 n_background / (2 eta0)` for every
+  direction, with the index recorded as `FarField.incident_n_medium`. A
+  scatterer in one medium, projected into that medium, reads the same
+  numbers as before. A `FarField` built by hand with `incident_e_v_per_m`
+  now needs `incident_n_medium` too, or the intensity passed, for the
+  default (`ValueError` otherwise).
+- **Far fields through a film are finite at its critical direction.** A
+  lossless film of lower index than the medium around it has no wavenumber
+  along the stack at its own critical direction (index 1.5 under 2.5 at
+  `ux = 0.6`). The projection through the layers read NaN there, and NaN
+  for `radiated_power` on an angle grid through it, or a finite value far
+  off its neighbours. That direction now reads the field's limit, within
+  about 1e-10 for a film 0.1 um thick or more at lambda0 = 1 um, rising as
+  the film thins to about 1e-8 at 1 nm. The rim of a k-space grid
+  (`ux^2 + uy^2 = 1`, exactly grazing) read NaN for the same reason when a
+  layer between the outer media has the index of the half space read (a
+  buried oxide under an oxide cover); it now reads 0, the grazing limit.
+- **`ph.perturbed_medium` is renamed `ph.mapped_medium`.** The function that
+  builds a custom medium from a base medium and imported temperature or
+  carrier-density maps keeps its arguments, behaviour and result under the
+  new name. The old name still works in this release as a deprecated alias,
+  as `ph.perturbed_medium` and as `photonhub.perturbation.perturbed_medium`:
+  it emits a `DeprecationWarning` naming `mapped_medium` and returns the
+  same medium. It is removed in the release after the one that first ships
+  `mapped_medium`, so replace `perturbed_medium(` with `mapped_medium(` now.
+  The module `photonhub.perturbation`, `SpatialMap`, `thermo_optic_index`,
+  `carrier_plasma` and the wire schema are unchanged, so saved specs load
+  as before.
 
 ## 0.1.7 (2026-11-02)
 

@@ -1,6 +1,8 @@
 """Background medium and boundary conditions."""
 
-from pydantic import Field
+from typing import Any, Optional
+
+from pydantic import BaseModel, Field, PrivateAttr
 
 from .base import BoundaryKind, FrozenModel
 
@@ -9,6 +11,20 @@ class Background(FrozenModel):
     """Homogeneous, nonmagnetic background; scalar relative permittivity."""
 
     permittivity: float = Field(default=1.0, ge=1.0)
+    # The materials-library entry this background was resolved from (a library
+    # entry or a library medium given as the Simulation's background), or None
+    # for one built by hand or read from a file. Client-side only, as on
+    # Medium: in no dump, no schema and no wire document. Read it with
+    # ``photonhub._material_properties.material_of``.
+    _material: Optional[Any] = PrivateAttr(default=None)
+
+    def __eq__(self, other) -> bool:
+        """Two backgrounds are equal when they are of one type and their
+        fields are equal: the library material a background was resolved
+        from does not take part."""
+        if not isinstance(other, BaseModel):
+            return NotImplemented
+        return type(self) is type(other) and self.__dict__ == other.__dict__
 
 
 class Boundaries(FrozenModel):

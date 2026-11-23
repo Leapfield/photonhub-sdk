@@ -113,6 +113,28 @@ def _in(data, name: str) -> bool:
         return False
 
 
+def _recipe_face_index(recipe, axis: str, normal_um: np.ndarray, along_um=None):
+    """The per-frequency index a far-field recipe gives the face normal to
+    ``axis`` at ``normal_um`` (its recorded coordinates along the normal,
+    wire frame): the surface's one medium, or for a box projected through
+    planar layers the layer of a face normal to them, and of a face along
+    them whose recorded coordinates along the stack axis (``along_um``)
+    lie in one layer; None for a face that crosses an interface. A sample
+    on an interface counts in the layer above, as in the projection."""
+    stack = recipe.get("stack")
+    if stack is None:
+        return np.asarray(recipe["n_medium"], dtype=np.float64)
+    z = np.asarray(normal_um if axis == stack["axis"] else
+                   (() if along_um is None else along_um), dtype=np.float64).ravel()
+    if not z.size:
+        return None
+    zi = np.asarray(stack["interfaces_um"], dtype=np.float64)
+    j = int(np.searchsorted(zi, float(np.min(z)), side="right"))
+    if axis != stack["axis"] and int(np.searchsorted(zi, float(np.max(z)), side="right")) != j:
+        return None
+    return np.asarray(stack["n_medium"][j], dtype=np.float64)
+
+
 def _face_of_recipe(data, name: str, simulation):
     """``(recipe, axis, sign)`` when ``name`` is a face a
     ``FarFieldMonitor`` compiled, else None."""
@@ -460,7 +482,9 @@ def colocated_fields(
         ``n_medium``, the index its recipe recorded, which ``far_field``
         projects into, when the recipe is known (the run keeps it, a
         reloaded result reads it back from ``client.json``, or
-        ``simulation=`` gives it). Without it, a surface read by its own
+        ``simulation=`` gives it); a face of a box across planar layers
+        carries the index of its layer when it is normal to them, and
+        none when it crosses them. Without it, a surface read by its own
         name (its face found by name, as ``far_field`` finds it) or a face
         of a box (two or more faces recorded under its prefix) warns that
         the index is not known; a lone face read by its own name is an
@@ -704,9 +728,12 @@ def _colocated(data, monitor_name, *, axis, freqs_hz, simulation, dl_um,
     if len(shared) == 1:
         coords[axis] = ((), shared.pop(), {"units": "um",
                                            "long_name": "the surface E and H share"})
-    if recipe is not None:
+    along = None
+    if recipe is not None and recipe.get("stack") and recipe["stack"]["axis"] in da.coords:
+        along = np.asarray(da.coords[recipe["stack"]["axis"]].values, dtype=np.float64)
+    rn = _recipe_face_index(recipe, axis, cn, along) if recipe is not None else None
+    if rn is not None:
         rf = np.asarray(recipe["freqs_hz"], dtype=np.float64)
-        rn = np.asarray(recipe["n_medium"], dtype=np.float64)
         n_f = np.array([rn[int(np.argmin(np.abs(rf - f)))] for f in freqs])
         coords["n_medium"] = ("f", n_f, {"long_name": "index of the medium the far-field "
                                                       "surface radiates into (its recipe)"})

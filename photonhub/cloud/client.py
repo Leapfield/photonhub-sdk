@@ -24,6 +24,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Optional
 
+from . import _spend_lock
 from ._ids import validate_job_id
 from .config import CloudConfig, CloudError
 
@@ -314,12 +315,20 @@ class HttpClient:
     one attempt. POST and DELETE requests are attempted once. HTTP errors
     raise ``CloudError`` with parsed details in ``body`` and the service's
     reason, one bounded line with secrets redacted, in the message.
-    Result redirects do not forward the bearer token to the redirected URL."""
+    Result redirects do not forward the bearer token to the redirected URL.
+
+    While ``PHOTONHUB_SPEND_LOCK`` is set in the environment, whatever its
+    value, only requests that cannot start billing are sent: every GET and
+    DELETE, and the POSTs for a quote, a new API key and a cancellation. Any
+    other request raises ``CloudError`` before it is built."""
     def __init__(self, cfg: CloudConfig):
         self.cfg = cfg
 
     def _open(self, method: str, path: str, *, body: Optional[dict] = None,
               deadline: Optional[float] = None, retry: bool = True):
+        # Every request of this client passes here, so this is where the
+        # spend lock holds for a caller that skips ph.cloud's entry points.
+        _spend_lock.require_request_unlocked(method, path)
         url = self.cfg.url + path
         # compact separators: a large launch profile is a fifth smaller on the wire
         data = json.dumps(body, separators=(",", ":")).encode() if body is not None else None
@@ -334,9 +343,39 @@ class HttpClient:
         # requests.
         req.add_unredirected_header(
             "Authorization", f"Bearer {self.cfg.api_key}")
-
-        last: Optional[Exception] = None
         max_attempts = _RETRIES if method == "GET" and retry else 1
+        try:
+            return self._send(req, method, path, max_attempts, deadline)
+        except CloudError as exc:
+            # A key from the photonhub login sign-in is minted again once
+            # when the service stops accepting it. A 401 is a refusal before
+            # any work, so sending the request again cannot duplicate a job.
+            if exc.status_code != 401 or not self._reauthorize():
+                raise
+        req.add_unredirected_header(
+            "Authorization", f"Bearer {self.cfg.api_key}")
+        return self._send(req, method, path, max_attempts, deadline)
+
+    def _reauthorize(self) -> bool:
+        """Replace a refused sign-in key with a newly minted one."""
+        service = getattr(self.cfg, "_signin_service", None)
+        if not service:
+            return False
+        from .. import _signin
+
+        try:
+            key = _signin.remint_cloud_key(service, self.cfg.api_key)
+        except _signin.SignInError as exc:
+            raise CloudError(str(exc), status_code=401) from exc
+        if not key or key == self.cfg.api_key:
+            return False
+        self.cfg.api_key = key
+        return True
+
+    def _send(self, req, method: str, path: str, max_attempts: int,
+              deadline: Optional[float]):
+        url = req.full_url
+        last: Optional[Exception] = None
         for attempt in range(max_attempts):
             request_timeout = self.cfg.request_timeout_s
             if deadline is not None:
@@ -613,7 +652,9 @@ class HttpClient:
 
         Return the service response. This low-level method does not perform
         preflight or enforce a spend limit. Use ``ph.cloud.submit`` for the
-        checked submission path."""
+        checked submission path. While ``PHOTONHUB_SPEND_LOCK`` is set it
+        raises ``CloudError`` and sends nothing."""
+        _spend_lock.require_spend_unlocked("HttpClient.submit_job")
         body: dict = {"spec": spec}
         if name is not None:
             body["name"] = name

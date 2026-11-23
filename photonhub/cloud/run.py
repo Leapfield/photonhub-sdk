@@ -27,7 +27,9 @@ from ..data import RunResult, SimulationMismatchError
 from ..runners.batch import Job
 from ..runners.local import SolverRunError
 from . import cache
+from ._display import CloudWaitDisplay
 from ._ids import validate_job_id
+from ._spend_lock import require_spend_unlocked
 from .client import HttpClient
 from .config import CloudConfig, CloudError, get_config
 
@@ -181,9 +183,10 @@ def _check_cloud_device_support(sim, device, *, entry=None) -> dict:
     return wire
 
 
-def _poll_and_download(http: HttpClient, cfg: CloudConfig, job_id: str, *,
-                       progress: ProgressCb, timeout: Optional[float],
-                       stop: Optional[threading.Event] = None) -> object:
+def _poll_then_download(http: HttpClient, cfg: CloudConfig, job_id: str, *,
+                        progress: ProgressCb, timeout: Optional[float],
+                        stop: Optional[threading.Event],
+                        display: CloudWaitDisplay | None) -> object:
     timeout = _poll_timeout(timeout)
     deadline = (time.monotonic() + timeout) if timeout is not None else None
     interval = cfg.poll_interval_s
@@ -214,6 +217,8 @@ def _poll_and_download(http: HttpClient, cfg: CloudConfig, job_id: str, *,
             progress(st["progress"])
             if deadline is not None and time.monotonic() >= deadline:
                 raise CloudJobTimeout(job_id, timeout)
+        if display is not None:
+            display.status(st)
         if state == "succeeded":
             break
         if state == "failed":
@@ -244,6 +249,8 @@ def _poll_and_download(http: HttpClient, cfg: CloudConfig, job_id: str, *,
             else:
                 time.sleep(sleep_for)
         interval = min(interval * 1.5, cfg.poll_backoff_max_s)
+    if display is not None:
+        display.downloading()
     try:
         return cache.download_bundle(http, cfg, job_id)
     except (BundleError, OSError) as exc:
@@ -322,7 +329,12 @@ def _finish_cloud_job(http: HttpClient, cfg: CloudConfig, job_id: str, *,
                       progress: ProgressCb = None,
                       timeout: Optional[float] = None,
                       simulation=None,
-                      stop: Optional[threading.Event] = None) -> RunResult:
+                      stop: Optional[threading.Event] = None,
+                      display: CloudWaitDisplay | None = None) -> RunResult:
+    # ``display`` draws the live status of the wait; None (every batch, study
+    # and Workbench caller) keeps it silent. A result loaded from the local
+    # cache needs no wait and draws nothing.
+    #
     # Every path that owns the Simulation passes it; a resume knows only the
     # id, so recover it from the spec stored at submit time. Both then restore
     # the first source's amplitude, and one paid job reads the same absolute
@@ -356,26 +368,42 @@ def _finish_cloud_job(http: HttpClient, cfg: CloudConfig, job_id: str, *,
             # Corruption the structural seal cannot see: drop the entry and
             # re-fetch this already-paid job from the service.
             cache.invalidate(cfg, job_id)
+
+    def collect() -> RunResult:
+        try:
+            bundle_dir = _poll_then_download(
+                http, cfg, job_id, progress=progress, timeout=timeout,
+                stop=stop, display=display)
+        except (SolverRunError, CloudJobTimeout):
+            raise
+        except CloudError as exc:
+            if exc.job_id is None:
+                exc.job_id = job_id
+            raise
+        try:
+            return read(bundle_dir)
+        except SimulationMismatchError:
+            raise                        # the paid result is fine; keep it
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            # Do not preserve a completion marker for outputs the public
+            # reader rejects; resume can safely re-fetch this already-paid job.
+            cache.invalidate(cfg, job_id)
+            raise CloudError(
+                f"cloud job {job_id} returned unreadable outputs: {exc}",
+                job_id=job_id) from exc
+
+    if display is None:
+        return collect()
+    # Every way the wait ends is told to the display, an interrupt included,
+    # so its line never dangles; "done" only once the result reads.
+    display.begin()
     try:
-        bundle_dir = _poll_and_download(
-            http, cfg, job_id, progress=progress, timeout=timeout, stop=stop)
-    except (SolverRunError, CloudJobTimeout):
+        result = collect()
+    except BaseException as exc:
+        display.end(exc)
         raise
-    except CloudError as exc:
-        if exc.job_id is None:
-            exc.job_id = job_id
-        raise
-    try:
-        return read(bundle_dir)
-    except SimulationMismatchError:
-        raise                            # the paid result is fine; keep it
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        # Do not preserve a completion marker for outputs the public reader
-        # rejects; resume can safely re-fetch this already-paid job.
-        cache.invalidate(cfg, job_id)
-        raise CloudError(
-            f"cloud job {job_id} returned unreadable outputs: {exc}",
-            job_id=job_id) from exc
+    display.done()
+    return result
 
 
 def _bind_quote(http: HttpClient, sim, *, device, solver,
@@ -462,7 +490,14 @@ def _cloud_run(sim, *, name=None, device=None, solver=None,
                cfg: Optional[CloudConfig] = None,
                max_usd: Optional[float] = None,
                preflight_wire: Optional[dict] = None,
-               defaults_resolved: bool = False) -> RunResult:
+               defaults_resolved: bool = False,
+               quiet: bool = True) -> RunResult:
+    # ``quiet`` defaults to silent here so an internal caller never draws;
+    # the public entry points pass their own (default False).
+    #
+    # First, as in every submitting entry point: under the spend lock not
+    # even the quote that precedes the submission is requested.
+    require_spend_unlocked("ph.cloud.run")
     device = _validate_web_device(device)
     wire = preflight_wire if preflight_wire is not None else _check_cloud_device_support(sim, device)
     sim.check_runnable()
@@ -478,19 +513,34 @@ def _cloud_run(sim, *, name=None, device=None, solver=None,
         wire, name=name, device=device, solver=solver, quote_id=quote_id)
     job_id = _submitted_job_id(resp)
     _store_submission(cfg, job_id, sim, wire)
+    display = (CloudWaitDisplay(job_id, device=device)
+               if progress is None and not quiet else None)
     return _finish_cloud_job(
-        http, cfg, job_id, progress=progress, timeout=timeout, simulation=sim)
+        http, cfg, job_id, progress=progress, timeout=timeout, simulation=sim,
+        display=display)
 
 
 @_renamed_timeout
 def run(sim, *, max_usd: Optional[float] = DEFAULT_MAX_USD, name=None,
         device: Optional[str] = "gpu", solver=None, progress: ProgressCb = None,
         wait_timeout_s: Optional[float] = None,
-        quote_id: Optional[str] = None) -> RunResult:
+        quote_id: Optional[str] = None, quiet: bool = False) -> RunResult:
     """Submit ``sim`` to the cloud under a dollar ceiling and block until its
     result is ready. Returns a :class:`RunResult`; raises
     :class:`SolverRunError` if the run fails, :class:`CloudError` for
     transport, auth or result-transfer problems and for a refused quote.
+
+    **Live status.** While it waits, this call draws a short status on
+    stderr, as a local run does: the job id once, then the job's state and
+    the time since submission (``queued 0:12``; ``running (starting the GPU
+    machine, then solving) 1:47``, which covers renting and booting the
+    machine as well as the solve), the solver's step progress when the
+    service forwards it, the download, and a closing line (``done in
+    2m51s``, or how the wait ended). In a terminal or a Jupyter notebook it
+    is one line redrawn in place; in a log or a pipe it is one line per change
+    of state plus at most one line every 30 s. ``quiet=True`` silences it,
+    and a ``progress`` callback, which receives each poll's progress payload,
+    replaces it.
 
     **Spend-safe by default.** The job is quoted first and submitted bound to
     that quote only when it is within ``max_usd`` (default $5) and the
@@ -516,16 +566,23 @@ def run(sim, *, max_usd: Optional[float] = DEFAULT_MAX_USD, name=None,
     build. The service runs only builds it has approved for the GPU. The
     quote and the submission carry the same device and solver. The check
     covers the quoted grid only: the solver image that runs the job is
-    versioned separately from the service that quotes it."""
+    versioned separately from the service that quotes it.
+
+    **Spend lock.** While the environment variable ``PHOTONHUB_SPEND_LOCK``
+    is set, whatever its value, every call that starts a job (this one,
+    :func:`submit`, :func:`run_quoted`, :func:`submit_quoted` and
+    ``Batch.run``) raises :class:`CloudError` before its first request.
+    Quotes, job status, :func:`resume` and cancel still work."""
     return _cloud_run(sim, name=name, device=device, solver=solver,
                       progress=progress, timeout=wait_timeout_s,
-                      quote_id=quote_id, max_usd=max_usd)
+                      quote_id=quote_id, max_usd=max_usd, quiet=quiet)
 
 
 @_renamed_timeout
 def run_quoted(sim, *, max_usd: float = DEFAULT_MAX_USD, name=None,
                device: str = "gpu", solver=None, progress: ProgressCb = None,
-               wait_timeout_s: Optional[float] = None) -> RunResult:
+               wait_timeout_s: Optional[float] = None,
+               quiet: bool = False) -> RunResult:
     """Preflight and submit one quote-bound job under a hard dollar ceiling.
 
     :func:`run` does the same by default; this form has no unquoted opt-out
@@ -539,13 +596,16 @@ def run_quoted(sim, *, max_usd: float = DEFAULT_MAX_USD, name=None,
     with :class:`CloudError`; the solver image that runs the job is versioned
     separately, so this checks the quote, not the run.  The service remains
     the final authority for quote expiry and concurrent balance changes.
-    ``device`` and ``solver`` default as in :func:`run`.
+    ``device`` and ``solver`` default as in :func:`run`. The wait draws the
+    same live status as :func:`run` on stderr; ``quiet=True`` silences it and
+    a ``progress`` callback replaces it.
     """
+    require_spend_unlocked("ph.cloud.run_quoted")
     accepted, wire = _quoted(sim, device=device, solver=solver, max_usd=max_usd)
     return _cloud_run(
         sim, name=name, device=accepted.device, solver=accepted.solver,
         progress=progress, timeout=wait_timeout_s, quote_id=accepted.quote_id,
-        preflight_wire=wire, defaults_resolved=True)
+        preflight_wire=wire, defaults_resolved=True, quiet=quiet)
 
 
 @_renamed_timeout
@@ -569,7 +629,13 @@ def submit(sim, *, max_usd: Optional[float] = DEFAULT_MAX_USD, name=None,
     job keeps running.
     ``wait_timeout_s`` bounds only how long ``job.result()`` polls: the
     service job keeps running, and billing, after it runs out.
-    ``timeout`` is its old name and warns."""
+    ``timeout`` is its old name and warns.
+
+    Like local ``ph.submit``, a submitted job draws no live status: its
+    polling runs in the background, where a status line would land in
+    whatever cell or output is current. Pass ``progress`` to follow it, or
+    use :func:`run` to block with the status shown."""
+    require_spend_unlocked("ph.cloud.submit")
     device = _validate_web_device(device)
     wire = (_preflighted_wire if _preflighted_wire is not None else
             _check_cloud_device_support(sim, device))
@@ -603,7 +669,10 @@ def submit_quoted(sim, *, max_usd: float = DEFAULT_MAX_USD, name=None,
                   device: str = "gpu", solver=None,
                   progress: ProgressCb = None,
                   wait_timeout_s: Optional[float] = None) -> Job:
-    """Async form of :func:`run_quoted`, returning the accepted service id."""
+    """Async form of :func:`run_quoted`, returning the accepted service id.
+    Like :func:`submit`, it draws no live status; pass ``progress`` to follow
+    the job."""
+    require_spend_unlocked("ph.cloud.submit_quoted")
     accepted, wire = _quoted(sim, device=device, solver=solver, max_usd=max_usd)
     return submit(
         sim, name=name, device=accepted.device, solver=accepted.solver,
@@ -614,7 +683,8 @@ def submit_quoted(sim, *, max_usd: float = DEFAULT_MAX_USD, name=None,
 
 @_renamed_timeout
 def resume(job_id: str, *, simulation=None, progress: ProgressCb = None,
-           wait_timeout_s: Optional[float] = None) -> Job:
+           wait_timeout_s: Optional[float] = None,
+           quiet: bool = False) -> Job:
     """Return a handle that resumes an already-submitted service job.
 
     If the job's result bundle was already downloaded and validated, the
@@ -622,6 +692,15 @@ def resume(job_id: str, *, simulation=None, progress: ProgressCb = None,
     job out. Otherwise it resumes polling exactly as before. ``job.cancel()``
     asks the service to cancel the job; ``wait_timeout_s`` bounds only the wait
     (``timeout`` is its old name and warns).
+
+    Resuming is how a blocking wait continues (``ph.cloud.resume(job_id)
+    .result()``), so while ``result()`` waits the handle draws the same live
+    status on stderr as :func:`run`, with the time counted from the resume.
+    When ``result()`` gives up (its ``timeout``, or an interrupt) it prints
+    a closing line and draws nothing more until ``result()`` is called
+    again; a job that ended meanwhile says how at that call. A result loaded
+    from the cache draws nothing. ``quiet=True`` silences it and a
+    ``progress`` callback replaces it.
 
     The result reads in the same absolute units and the same frame as the
     call that submitted the job: this client stores the wire spec of every job
@@ -656,9 +735,46 @@ def resume(job_id: str, *, simulation=None, progress: ProgressCb = None,
     cfg = get_config()
     http = HttpClient(cfg)
     stop = threading.Event()
-    return Job(
+    # Detached until result() waits: the poll runs on the handle's thread,
+    # and a status drawn while nobody waits would land in whatever the
+    # caller prints next (another notebook cell, a log).
+    display = (CloudWaitDisplay(job_id, verb="resumed", attached=False)
+               if progress is None and not quiet else None)
+    return _WaitDrawnJob(
         lambda: _finish_cloud_job(
             http, cfg, job_id, progress=progress, timeout=timeout,
-            simulation=simulation, stop=stop),
-        name=job_id, job_id=job_id,
+            simulation=simulation, stop=stop, display=display),
+        display=display, name=job_id, job_id=job_id,
         on_cancel=lambda: _cancel_service_job(cfg, job_id, stop))
+
+
+class _WaitDrawnJob(Job):
+    """A resumed cloud job whose live status (``display``, or None for a
+    quiet one) is drawn only while :meth:`result` blocks."""
+
+    def __init__(self, fn, *, display: CloudWaitDisplay | None, **kw):
+        self._display = display
+        super().__init__(fn, **kw)
+
+    def result(self, timeout: float | None = None) -> RunResult:
+        display = self._display
+        if display is None:
+            return super().result(timeout)
+        try:
+            display.attach()
+            return super().result(timeout)
+        finally:
+            # However the wait leaves (its timeout, an interrupt, even a
+            # second one inside attach), a job that goes on stops drawing.
+            if not self.done:
+                display.detach()
+
+    def cancel(self):
+        before = self._exc
+        reply = super().cancel()
+        if (self._display is not None and self._exc is not before
+                and isinstance(self._exc, SolverRunError)):
+            # the wait had given up with "still running and billing"; the
+            # job is cancelled now, so the next result() says that instead
+            self._display.cancelled()
+        return reply

@@ -50,38 +50,14 @@ def _paint_indices(sim, axis: str, plane_value_um: float,
     ``idx[iy=v, ix=h]`` with ``-1`` = background and ``i`` =
     ``sim.structures[i]``. Painting indices (not eps values) lets a per-frequency
     consumer sample the geometry on the mesh ONCE and re-map material values per frequency
-    (dispersive media, :meth:`Medium.permittivity_at_hz`)."""
-    a = _geom.axis_index(axis)
-    h_letter, v_letter = _geom.in_plane_axes(axis)
-    h_idx, v_idx = _AXES.index(h_letter), _AXES.index(v_letter)
-    HH, VV = np.meshgrid(h_centers, v_centers)  # (n_v, n_h)
-    idx = np.full(HH.shape, -1, dtype=np.int32)
-    for si, s in enumerate(sim.structures):
-        g = s.geometry
-        gt = getattr(g, "type", None)
-        if gt == "box":
-            c, sz = g.center_um, g.size_um
-            if abs(plane_value_um - c[a]) > sz[a] / 2.0:
-                continue
-            inside = ((np.abs(HH - c[h_idx]) <= sz[h_idx] / 2.0)
-                      & (np.abs(VV - c[v_idx]) <= sz[v_idx] / 2.0))
-            idx[inside] = si
-        elif gt == "polyslab":
-            inside = _veps._polyslab_inside(g, axis, plane_value_um, HH, VV, h_idx, v_idx)
-            if inside is not None:
-                idx[inside] = si
-        elif gt == "cylinder":
-            inside = _veps._cylinder_inside(g, axis, plane_value_um, HH, VV, h_idx, v_idx)
-            if inside is not None:
-                idx[inside] = si
-        elif gt == "sphere":
-            c, r = g.center_um, g.radius_um
-            d_axis = plane_value_um - c[a]
-            if abs(d_axis) >= r:
-                continue
-            inside = ((HH - c[h_idx]) ** 2 + (VV - c[v_idx]) ** 2 + d_axis ** 2) <= r * r
-            idx[inside] = si
-    return idx
+    (dispersive media, :meth:`Medium.permittivity_at_hz`). The paint itself is
+    :func:`photonhub.analysis._paint.paint_structure_indices`, called with
+    the simulation's structures and the in-plane order read here, at the
+    call."""
+    from ._paint import paint_structure_indices
+
+    return paint_structure_indices(sim.structures, axis, plane_value_um, h_centers, v_centers,
+                                   in_plane=_geom.in_plane_axes(axis))
 
 
 def _anchored(sim, eps_of_medium: Optional[Mapping[int, float]], *, warn: bool = True):
@@ -144,7 +120,7 @@ def _custom_overlay(sim, axis: str, plane_value_um: float,
                     h_centers: np.ndarray, v_centers: np.ndarray, idx: np.ndarray,
                     eps_of_medium: Optional[Mapping[int, float]] = None):
     """``[(mask, eps)]`` for each painted structure whose medium carries a
-    permittivity array (a custom medium, e.g. ``ph.perturbed_medium``): the
+    permittivity array (a custom medium, e.g. ``ph.mapped_medium``): the
     array's own value at every sub-sample it owns, by the solver's node lookup
     (:func:`viz.eps.custom_eps_at`), so a port inside a heated or doped region
     solves the perturbed cross-section rather than the scalar
@@ -435,7 +411,7 @@ def solve_mode_on_cross_section(
     matches no medium of the simulation warns and is ignored; a key on a
     structure outside the window is fine. A domain fit (``domain=ph.Domain()``)
     makes media of its own: a medium placed by node coordinates
-    (``ph.perturbed_medium``) moves into the wire frame as a copy, and the
+    (``ph.mapped_medium``) moves into the wire frame as a copy, and the
     guide extension the fit adds behind a port owns the port plane with the
     guide's medium, or with a box-spanning grid (``Medium.from_eps_array``)
     placed by node coordinates. Each records the media it stands for, so an

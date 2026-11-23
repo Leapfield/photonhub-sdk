@@ -443,7 +443,8 @@ Rebuild these by hand. They do not map line by line.
 | Sweep | `ph.Batch({...})` or `ph.study` |
 | Topology optimization | `ph.DesignRegion`, `ph.value_and_gradient`, `ph.optimize` |
 | Shape optimization | `ph.PolygonProfile`, `ph.optimize_parametric` |
-| Temperature or carrier map from a file | `ph.perturbed_medium`, `ph.thermo_optic_index`, `ph.carrier_plasma` |
+| Fabrication corners, several simulations | `ph.SimulationCase` per corner (`bias_um` on the profile), `ph.optimize_multi_case` |
+| Temperature or carrier map from a file | `ph.mapped_medium`, `ph.thermo_optic_index`, `ph.carrier_plasma` |
 
 **S-matrix notes**
 

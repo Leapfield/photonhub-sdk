@@ -229,7 +229,9 @@ def convert_to_hdf5(src: Union[str, Path],
                     if spec_path.is_file():
                         f.create_dataset(
                             "sim_json",
-                            data=spec_path.read_text(encoding="utf-8"),
+                            # Preserve CRLF/BOM exactly: provenance hashes the
+                            # executed bytes, not normalized text newlines.
+                            data=spec_path.read_bytes().decode("utf-8"),
                             dtype=h5py.string_dtype("utf-8"))
                         # and its client state (a fitted domain's origin, the
                         # symmetry-plane record, declared ports), found where

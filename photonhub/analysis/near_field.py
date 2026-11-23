@@ -88,9 +88,11 @@ radiates into, over the face's extent, with the sampling of
 index gives a ``UserWarning``, never a silent change; so does a closed box
 across an interface, which an explicit or ``"auto"`` index refuses.
 ``n_medium="auto"`` uses the sampled index and refuses a lossy medium (loss
-tangent above 1e-3). A layered half-space (a plane in the cladding above a
-substrate, a box that straddles an interface) is outside this model: its far
-field needs the layered Green's function, which this module does not have.
+tangent above 1e-3). A closed ``FarFieldMonitor`` box across or in planar
+layers projects through them instead (see "Planar layers" below); an open plane or
+an open box in a layered half-space (a plane in the cladding above a
+substrate) keeps this one-medium projection, a truncated approximation of
+that half space's far field.
 For a fixed current source the power radiated into index ``n`` is ``n``
 times the vacuum value (``P = eta k^2 |I l|^2 / (12 pi)``), and the far-field
 amplitude ``F`` of a dipole is index-independent (``k eta = k0 eta0``). The
@@ -204,6 +206,36 @@ same faces is read as recorded (a box with a face left out is then not cut
 along that axis at all, see ``faces``), and the earlier readout refuses
 them. An open surface is a truncated one (a Kirchhoff approximation): see
 the docs for what it costs.
+
+**Planar layers.** A closed ``FarFieldMonitor`` box whose faces cross planar
+layers (``Box`` structures that span the whole domain along two axes, a
+substrate under a cladding or a film on a substrate), or that sits in one
+of them, radiates into the stack, not into one medium (the layers'
+reflection of what it encloses is sourced outside it, so a one-medium
+projection would give the pattern of the source in a uniform medium). Its far field in each of the two outer half
+spaces is computed by reciprocity: the far field along ``p`` (theta-hat or
+phi-hat) in direction ``r_hat`` is
+
+    F_p = (i k0 eta0 / 4 pi) integral_S (e_p . J - h_p . M) dS
+
+with ``(e_p, h_p)`` the stack's total field (incident, reflected and
+transmitted, s and p waves, by a transfer recursion that stays stable in
+evanescent layers) for a plane wave ``p e^{-i k_H r_hat . r'}`` arriving
+from that direction in the half space's medium (``k_H = n_H k0``). In one
+medium this is the kernel above, term for term. Directions in the less
+dense half space's forbidden zone, beyond the critical angle seen from the
+denser one, are included: there the stack's field decays across the less
+dense layers. The in-plane phase is unchanged, so the kernel stays
+separable: a face normal to the layers sits in one of them, and a face
+across them is integrated layer by layer along the stack axis, each piece
+from its own samples with the fourth-order rule cut at the interfaces (the
+field and the current jump there). Each direction reads the index of its
+own half space: the intensity is ``|F|^2 / (2 eta_H)`` and
+``FarField.n_medium`` holds one index per frequency and point. The far
+field holds only what reaches the far zone: power guided along an
+intermediate layer, and the lateral wave along an interface (which falls
+faster than ``1/r``), are not in ``radiated_power``. The exact (finite-distance) projection and
+Cartesian targets are refused through layers.
 
 **Target grids and the exact projection.** The far-field amplitudes are
 read on one of three grids: directions ``(theta, phi)``; direction cosines
@@ -331,7 +363,9 @@ class FarField:
       with the grid's coordinates along ``point``.
 
     Along ``f`` (Hz) every array carries the vacuum wavelength ``wlen_um``
-    and the index ``n_medium`` projected into as coordinates. The data
+    and the index ``n_medium`` projected into as coordinates (through
+    planar layers ``n_medium`` runs over ``f`` and the grid's dims, each
+    point its half space's index). The data
     variables are the far-field amplitudes ``e_theta`` and ``e_phi`` (V,
     see below), for an exact projection also ``e_r`` (V) and ``h_r``,
     ``h_theta``, ``h_phi`` (A), the radiation intensity ``intensity``
@@ -379,8 +413,12 @@ class FarField:
     n_medium:
         Index of the medium the field was projected into: a float (1.0, the
         default, is vacuum), or a ``(n_freq,)`` array when it varies with
-        frequency. It sets the wave impedance ``eta = eta0 / n_medium`` that
-        the intensity and every quantity derived from it use.
+        frequency. A projection through planar layers (a closed
+        ``FarFieldMonitor`` box across them) gives each point the index of
+        the outer half space its direction lies in, a ``(n_freq, n_point)``
+        array; :attr:`dataset` then carries it over ``f`` and the grid's
+        dims. It sets the wave impedance ``eta = eta0 / n_medium`` that the
+        intensity and every quantity derived from it use.
     grid:
         ``"angle"`` (``theta_rad``, ``phi_rad``), ``"kspace"`` (``ux``,
         ``uy``) or ``"cartesian"`` (points on a plane, ``x_um``, ``y_um``).
@@ -424,6 +462,13 @@ class FarField:
         :class:`~photonhub.TFSFBox` launches, recorded by :func:`far_field`
         from the run's simulation; ``None`` otherwise. :meth:`cross_section`
         divides by its intensity.
+    incident_n_medium:
+        The index of the medium that plane wave travels in, the
+        simulation's background (where the ``TFSFBox`` sits), recorded with
+        ``incident_e_v_per_m``; ``None`` otherwise. It sets the incident
+        intensity ``|E0|^2 incident_n_medium / (2 eta0)`` of
+        :meth:`cross_section`, whatever index ``n_medium`` gives each
+        direction.
     phase_origin_um:
         The point (um, the frame of ``data[name]``) the amplitudes' phase
         refers to, recorded by :func:`far_field`: ``origin_um`` when it was
@@ -457,6 +502,7 @@ class FarField:
     plane_axis: Optional[str] = None
     incident_e_v_per_m: Optional[float] = None
     phase_origin_um: Optional[Tuple[float, float, float]] = None
+    incident_n_medium: Optional[float] = None
 
     def __getattribute__(self, name: str):
         # The flat layout is deprecated for the user, not for this package,
@@ -541,20 +587,30 @@ class FarField:
         projected frequency, or an :class:`xarray.DataArray` over ``f`` read
         at the projected frequencies (a :class:`~photonhub.PowerMonitor`
         window inside a :class:`~photonhub.TFSFBox`, divided by its area,
-        for instance). By default it is the declared plane wave's,
-        ``|E0|^2 / (2 eta)`` with ``E0`` the amplitude of the run's one
-        ``TFSFBox`` (:attr:`incident_e_v_per_m`) and ``eta`` the medium's
-        impedance, so on the far-field approximation ``dsigma/dOmega =
-        (|e_theta|^2 + |e_phi|^2) / |E0|^2``. The plane wave the grid
+        for instance). By default it is the declared plane wave's intensity
+        in the medium it travels in, ``|E0|^2 n_inc / (2 eta0)``, with
+        ``E0`` the amplitude of the run's one ``TFSFBox``
+        (:attr:`incident_e_v_per_m`) and ``n_inc`` the index of the
+        simulation's background, where the box sits
+        (:attr:`incident_n_medium`): one intensity for every direction,
+        whatever index ``n_medium`` gives it. On the far-field
+        approximation, then, ``dsigma/dOmega = (|e_theta|^2 + |e_phi|^2)
+        / |E0|^2`` where the far field is read in the incident medium; a
+        direction read in a medium of index ``n`` (the other half space of
+        a projection through planar layers, or ``n_medium`` set to another
+        index) carries the factor ``n / n_inc`` on that. The plane wave the grid
         carries has ``cos(k dl / 2)`` of that intensity in a
         ``PowerMonitor`` (0.8 % less at 25 cells per wavelength), so a cross
         section divided by an incident flux measured without the scatterer
         reads that much higher. A projection of anything else
         (several sources, another kind, a plain mapping of arrays, a result
-        whose simulation is unknown) needs it given: ``ValueError``. The
+        whose simulation is unknown) needs it given: ``ValueError``; so
+        does a ``FarField`` that holds ``incident_e_v_per_m`` without
+        ``incident_n_medium`` (one built by hand), since the medium the wave
+        travels in is not guessed. The
         surface must hold scattered field only, as a ``TFSFBox``'s outside
         does."""
-        from ._far_field_results import impedance, per_frequency
+        from ._far_field_results import per_frequency
         if incident_intensity_w_per_m2 is None:
             e0 = self.incident_e_v_per_m
             if e0 is None:
@@ -562,7 +618,15 @@ class FarField:
                     "FarField.cross_section needs the incident intensity, "
                     "incident_intensity_w_per_m2= (W/m^2): this projection does not come "
                     "from a run driven by one TFSFBox, whose plane wave would give it")
-            i_inc = float(e0) ** 2 / (2.0 * impedance(self))
+            n_inc = self.incident_n_medium
+            if n_inc is None:
+                raise ValueError(
+                    "FarField.cross_section needs the incident intensity, "
+                    "incident_intensity_w_per_m2= (W/m^2): this FarField holds the plane "
+                    "wave's amplitude (incident_e_v_per_m) but not the index of the medium "
+                    "it travels in (incident_n_medium), so its intensity |E0|^2 n / (2 eta0) "
+                    "is not known. Pass the intensity, or set incident_n_medium")
+            i_inc = float(e0) ** 2 * float(n_inc) / (2.0 * ETA0)
         else:
             i_inc = xr.DataArray(per_frequency(incident_intensity_w_per_m2, self.freqs_hz,
                                                "incident_intensity_w_per_m2", "W/m^2"),
@@ -746,11 +810,13 @@ class FarField:
     # --- the flat layout (deprecated, kept for one release) --------------------
 
     def _impedance(self) -> Union[float, np.ndarray]:
-        """``eta = eta0 / n_medium``: a scalar, or a ``(n_freq, 1)`` column
-        that broadcasts over directions. At ``n_medium = 1`` it is ``eta0``
-        exactly (IEEE division by 1), so vacuum results are unchanged."""
+        """``eta = eta0 / n_medium``: a scalar, a ``(n_freq, 1)`` column
+        that broadcasts over directions, or ``(n_freq, n_point)`` for a
+        projection through planar layers (each point its half space's). At
+        ``n_medium = 1`` it is ``eta0`` exactly (IEEE division by 1), so
+        vacuum results are unchanged."""
         eta = ETA0 / np.asarray(self.n_medium, dtype=np.float64)
-        return eta[:, None] if np.ndim(eta) else eta
+        return eta[:, None] if np.ndim(eta) == 1 else eta
 
     @property
     def propagating(self) -> np.ndarray:
@@ -885,7 +951,10 @@ class FarField:
                 "exact=True and r_um=, or onto a Cartesian grid, or use "
                 "renormalize(distance_um)")
         n = np.atleast_1d(np.asarray(self.n_medium, dtype=np.float64))
-        k = (2.0 * np.pi * self.freqs_hz / C0 * (n if n.size > 1 else n[0]))[:, None]
+        if n.ndim == 2:               # planar layers: each point its half space's
+            k = 2.0 * np.pi * self.freqs_hz[:, None] / C0 * n
+        else:
+            k = (2.0 * np.pi * self.freqs_hz / C0 * (n if n.size > 1 else n[0]))[:, None]
         r = np.asarray(self.r_um, dtype=np.float64)[None, :] * 1e-6
         with np.errstate(invalid="ignore", divide="ignore"):
             spread = np.exp(1j * k * r) / r      # nan where a point has no field
@@ -2526,6 +2595,37 @@ def far_field(
         warning, the projection is into vacuum unless ``n_medium`` says
         otherwise, and the faces are read as recorded (no open edge, no
         window).
+
+        A closed ``FarFieldMonitor`` box across or in planar layers (its
+        recipe holds the stack) projects through them into both outer half spaces
+        (see "Planar layers" in the module docs): onto directions only
+        (``theta_rad`` and ``phi_rad``, or ``ux`` and ``uy``), each point
+        read with the index of the half space it lies in, ``n_medium`` left
+        out. Its ``radiated_power`` is the power that reaches the far zone,
+        which leaves out what a layer between the two outer media guides.
+        For a dipole 0.48 um above a substrate of index 1.45 (vacuum
+        above, lambda = 1 um, a box 1.24 um wide reaching 0.21 um into the
+        substrate and 0.62 um above the dipole, uniform mesh), each half
+        space reads within 0.49 % of its own peak at 20 cells per substrate
+        wavelength and 0.12 % at 40 on the dipole's exact fields (x, z,
+        tilted and circular sources),
+        and within 0.41 % and 0.17 % at 20 and 30 cells on the solver's
+        (subpixel averaging on the planar interface, no dispersion, PML one
+        substrate wavelength, 100 periods), the light beyond the critical
+        angle included. A wider box reads worse at a given mesh (falling
+        with the square of the cell all the same): over index 3.5 at 20
+        cells per substrate wavelength, on exact fields, the x dipole's
+        error in the substrate (the worst of the x and z dipoles and both
+        half spaces) is 0.26 to 0.30 % for a box 0.51 um wide and 0.85 to
+        0.95 % for one 1.24 um wide, over boxes reaching 0.09 to 0.3 um
+        into the substrate and 0.26 or 0.62 um above the dipole; the 1.24
+        um box reads 0.23 to 0.24 % at 40 cells. ``n_medium``,
+        ``exact=True`` and Cartesian targets are refused for such a box,
+        across the layers or in one of them; ``far_field(data, "",
+        faces=sim.far_field_monitors[name], n_medium=...)`` gives the
+        one-medium projection, which ignores the layers. A recipe an
+        earlier SDK recorded with one medium for a box that has planar
+        layers around it projects as recorded, with a warning to re-run.
     theta_rad, phi_rad:
         Far-field directions (radians). With ``mesh=True`` (default) these are
         1-D axes meshed into a ``(n_theta, n_phi)`` grid (``theta_rad``
@@ -2612,10 +2712,12 @@ def far_field(
           damped poles or ``conductivity_s_per_m``) raises ``ValueError``.
 
         A half-space that is not homogeneous (a plane in the cladding over
-        a substrate, a box that straddles an interface) is outside the
-        model: its far field needs the layered Green's function. The
-        readout's errors scale with the cell in medium wavelengths,
-        ``n_medium * k0 * dl``.
+        a substrate) is outside this model: such a plane, or an open box,
+        is read as if one medium filled it. A closed ``FarFieldMonitor``
+        box across or beside the interface projects through the layers instead, and
+        takes no ``n_medium`` (``ValueError``; ``"auto"`` is accepted and
+        changes nothing). The readout's errors scale with the cell in
+        medium wavelengths, ``n_medium * k0 * dl``.
     yee:
         How the recorded components are read.
 
@@ -2830,7 +2932,9 @@ def far_field(
         of a plane the directions that end at or behind it (its grazing
         rim) read ``nan``, with intensity 0 and a warning, and a grid with
         no direction in front of it is refused. Needs the default
-        Yee-lattice readout.
+        Yee-lattice readout. Refused for a surface across planar layers,
+        whose field at a finite distance needs the stack's Green's
+        function.
     r_um:
         The distance (um) of an exact projection on an angle or k-space
         grid, from ``origin_um``.
@@ -2890,11 +2994,13 @@ def far_field(
         plane_um=plane_um, x_um=x_um, y_um=y_um, exact=exact, r_um=r_um,
         origin_um=origin_um)
     # A run driven by one TF/SF box: the plane wave cross_section() divides
-    # by; and the point the amplitudes' phase refers to (renormalize()).
-    from ._far_field_results import incident_amplitude
+    # by, and the medium it travels in; and the point the amplitudes' phase
+    # refers to (renormalize()).
+    from ._far_field_results import incident_wave
     phase_origin = (result.origin_um if result.origin_um is not None
                     else tuple(float(v) for v in _frame_offset(data)))
-    return _evolve(result, incident_e_v_per_m=incident_amplitude(data),
+    e0, n_inc = incident_wave(data)
+    return _evolve(result, incident_e_v_per_m=e0, incident_n_medium=n_inc,
                    phase_origin_um=phase_origin)
 
 
@@ -3050,6 +3156,22 @@ def _far_field_impl(
     else:
         freqs = [float(f) for f in np.atleast_1d(freqs_hz)]
 
+    # A closed FarFieldMonitor box across planar layers projects through its
+    # stack, into both outer half spaces, by reciprocity with the stack's
+    # plane-wave field.
+    stack = surface.stack if surface is not None else None
+    if stack is not None:
+        _check_layered(readout, n_medium, exact, grid_args, monitor_name)
+        targets = _resolve_targets(data, list(face_specs), readout, **grid_args)
+        if targets.grid == "cartesian":
+            raise ValueError(
+                f"far_field: {_layered_what(monitor_name)}; it projects onto directions only "
+                "(theta_rad and phi_rad, or ux and uy), not onto points on a plane: each "
+                "point would need the stack's Green's function at a finite distance. "
+                + _one_medium_route(monitor_name, "x_um=..., y_um=..., plane_um=..."))
+        return _layered_projection(face_specs, face_names, freqs, readout, yee_plane,
+                                   targets, stack)
+
     # A FarFieldMonitor's surface radiates into the medium its build sampled
     # at its faces, unless n_medium says otherwise; index 1 stays the
     # default (n_medium=None), bit for bit.
@@ -3168,16 +3290,38 @@ _FACE_SUFFIX = {"x_minus": ("x", -1.0), "x_plus": ("x", 1.0), "y_minus": ("y", -
 class _Surface:
     """A ``FarFieldMonitor``'s surface as ``far_field`` reads it: its faces
     ``(monitor name, axis, outward sign)``, ``{frequency: index}`` of the
-    medium they sit in (None: not known), and from its recipe the symmetry
-    planes it was compiled with, the faces an open box left out
-    ``(axis, sign, declared plane um)`` and a plane's edge window
-    ``((axis, fraction, lo_um, hi_um), ...)``."""
+    medium they sit in (None: not known, or a box across planar layers), and
+    from its recipe the symmetry planes it was compiled with, the faces an
+    open box left out ``(axis, sign, declared plane um)``, a plane's edge
+    window ``((axis, fraction, lo_um, hi_um), ...)`` and, for a closed box
+    across planar layers, the stack it projects through
+    (:class:`_StackSpec`)."""
 
     faces: list
     index: Optional[Dict[float, float]]
     symmetry: Optional[Tuple[int, int, int]] = None
     left_out: Tuple = ()
     window: Optional[Tuple] = None
+    stack: Optional["_StackSpec"] = None
+
+
+@dataclass(frozen=True)
+class _StackSpec:
+    """The planar stack a closed ``FarFieldMonitor`` box projects through,
+    from its recipe: the stack axis, its interfaces (um, the wire frame,
+    increasing), and per recorded frequency the index of each layer from the
+    ``-axis`` side up (``n[layer][frequency]``)."""
+
+    axis: str
+    interfaces_um: Tuple[float, ...]
+    freqs_hz: Tuple[float, ...]
+    n: Tuple[Tuple[float, ...], ...]
+
+    def layers_at(self, freq_hz: float) -> np.ndarray:
+        """Each layer's index at the recorded frequency nearest ``freq_hz``."""
+        rec_f = np.asarray(self.freqs_hz, dtype=np.float64)
+        i = int(np.argmin(np.abs(rec_f - float(freq_hz))))
+        return np.asarray([row[i] for row in self.n], dtype=np.float64)
 
 
 def _recipes_of(holder) -> Mapping:
@@ -3220,7 +3364,22 @@ def _far_field_surface(data, name, simulation) -> Optional[_Surface]:
             raise KeyError(
                 f"far_field: the far-field surface {name!r} records the faces {missing}, "
                 "which are not in this result")
-        index = {float(f): float(n) for f, n in zip(rec["freqs_hz"], rec["n_medium"])}
+        stack = rec.get("stack")
+        if stack is None and rec.get("n_medium") is not None:
+            from ..components.far_field_monitor import projects_through_layers
+
+            if projects_through_layers(holder, name, rec):
+                _warn(
+                    f"the far-field surface {name!r} was recorded as a closed box in one "
+                    f"medium (index {_fmt_index(rec['n_medium'])}), but planar layers lie "
+                    "around it in its scene, which this SDK projects it through: an earlier "
+                    "SDK (0.1.7 and before) wrote this recipe, and its one-medium projection "
+                    "leaves out the layers' reflections and the half space beyond them (for "
+                    "a dipole over a substrate, the free dipole's pattern). The projection "
+                    "here follows the recorded recipe; re-run the simulation with this SDK "
+                    "to project through the layers")
+        index = (None if rec.get("n_medium") is None else
+                 {float(f): float(n) for f, n in zip(rec["freqs_hz"], rec["n_medium"])})
         sym = rec.get("symmetry")
         return _Surface(
             faces=faces, index=index,
@@ -3228,7 +3387,12 @@ def _far_field_surface(data, name, simulation) -> Optional[_Surface]:
             left_out=tuple((str(ax), float(sg), float(plane_um))
                            for ax, sg, plane_um in (rec.get("open") or ())),
             window=None if rec.get("window") is None else tuple(
-                (str(a), float(f), float(lo), float(hi)) for a, f, lo, hi in rec["window"]))
+                (str(a), float(f), float(lo), float(hi)) for a, f, lo, hi in rec["window"]),
+            stack=None if stack is None else _StackSpec(
+                axis=str(stack["axis"]),
+                interfaces_um=tuple(float(z) for z in stack["interfaces_um"]),
+                freqs_hz=tuple(float(f) for f in rec["freqs_hz"]),
+                n=tuple(tuple(float(v) for v in row) for row in stack["n_medium"])))
     try:
         keys = list(data.keys())
     except (AttributeError, TypeError):
@@ -3250,6 +3414,11 @@ def _far_field_surface(data, name, simulation) -> Optional[_Surface]:
     return _Surface(faces=found, index=None)
 
 
+def _fmt_index(values) -> str:
+    v = [float(x) for x in np.atleast_1d(values)]
+    return f"{v[0]:.6g}" if min(v) == max(v) else f"{min(v):.6g} to {max(v):.6g}"
+
+
 def _surface_index(by_freq: Mapping, freqs) -> Optional[Union[float, list]]:
     """The index a surface's recipe gives each projected frequency (the
     recorded frequency nearest it): ``None`` for vacuum throughout (the
@@ -3260,6 +3429,186 @@ def _surface_index(by_freq: Mapping, freqs) -> Optional[Union[float, list]]:
     if all(v == 1.0 for v in n):
         return None
     return n[0] if all(v == n[0] for v in n) else n
+
+
+# --- Projection through planar layers ---------------------------------------
+#
+# A closed FarFieldMonitor box across planar layers (each spanning the
+# domain, normal to one axis) radiates into the stack, not into one medium.
+# Its far field in each outer half space is the reaction of its currents
+# with the stack's field of a plane wave arriving from that direction
+# (reciprocity, _far_field_layers): the in-plane phase is unchanged, so the
+# kernel stays separable, and only the factor along the stack axis becomes a
+# per-layer pair of up and down waves.
+
+def _layered_what(name: str) -> str:
+    return (f"the far-field surface {name!r} is a closed box projected through planar "
+            "layers (it crosses them, or sits in one of them with layers around it)")
+
+
+def _one_medium_route(name: str, args: str) -> str:
+    """How to get the one-medium projection of a layered box back."""
+    return ("The one-medium projection, which ignores the layers (what SDKs up to 0.1.7 "
+            "computed for a box in one layer), takes the faces as a list: far_field(data, "
+            f"\"\", faces=sim.far_field_monitors[{name!r}], n_medium=..., {args})")
+
+
+def _check_layered(readout: _Readout, n_medium, exact: bool, grid_args, name: str) -> None:
+    """Refuse what a projection through planar layers cannot do."""
+    if n_medium is not None and not (isinstance(n_medium, str) and n_medium == "auto"):
+        raise ValueError(
+            f"far_field: {_layered_what(name)}, into each outer half space with that half "
+            "space's own index; n_medium does not apply. Leave it out. "
+            + _one_medium_route(name, "theta_rad=..., phi_rad=..."))
+    if exact:
+        raise ValueError(
+            f"far_field(exact=True): {_layered_what(name)}, in the far-field approximation "
+            "only; the field at a finite distance needs the stack's Green's function, which "
+            "far_field does not have. " + _one_medium_route(name, "exact=True, r_um=..."))
+    if readout.legacy:
+        raise ValueError(
+            f"far_field: {_layered_what(name)}, which needs the default Yee-lattice readout, "
+            "but this projection would use the earlier one (yee='legacy', or a fallback the "
+            "warning above names). Pass the RunResult the faces came from and leave yee at "
+            "its default")
+
+
+def _layered_projection(face_specs, face_names, freqs, readout: _Readout, plane: str,
+                        targets: "_Targets", stack: _StackSpec) -> FarField:
+    """The far-field amplitudes of a closed box across planar layers on the
+    directions of ``targets``: per frequency the stack's plane-wave field
+    (:func:`~photonhub.analysis._far_field_layers.stack_waves`) against each
+    pass of the Yee-lattice readout's currents (:func:`_yee_passes`), the
+    passes averaged as in the homogeneous readout. Each point reads the
+    index of the half space it lies in."""
+    from . import _far_field_layers as _lay
+
+    ia = "xyz".index(stack.axis)
+    z_m = np.asarray(stack.interfaces_um, dtype=np.float64) * 1e-6
+    live = targets.live
+    th, ph, rh = targets.theta[live], targets.phi[live], targets.rhat[live]
+    n_freq, n_dir = len(freqs), int(np.count_nonzero(live))
+    e_theta = np.zeros((n_freq, n_dir), dtype=np.complex128)
+    e_phi = np.zeros((n_freq, n_dir), dtype=np.complex128)
+    n_point = np.zeros((n_freq, n_dir))
+    for fi, f in enumerate(freqs):
+        k0 = 2.0 * np.pi * float(f) / C0
+        waves = _lay.stack_waves(stack.layers_at(f), z_m, k0, th, ph, ia, rhat=rh)
+        results = []
+        for faces, bounds in _yee_passes(face_specs, f, readout=readout, plane=plane,
+                                         names=face_names):
+            acc = np.zeros((2, n_dir), dtype=np.complex128)
+            for fc in faces:
+                ax, sg = fc["axis"], fc["sign"]
+                t1, t2 = _TRANSVERSE[ax]
+                terms = _face_terms(fc)
+                if fc["box"]:
+                    for term in terms:
+                        _refuse_open_box(term, t1, t2, bounds, fc["label"], ax, sg)
+                acc += _layered_face(terms, ax, bounds, waves, readout.grid)
+            results.append(acc)
+        amp = results[0] if len(results) == 1 else 0.5 * (results[0] + results[1])
+        pref = 1j * k0 * ETA0 / (4.0 * np.pi)     # i k_H eta_H / (4 pi), any medium
+        e_theta[fi], e_phi[fi] = pref * amp[0], pref * amp[1]
+        n_point[fi] = waves.n_out
+    return _layered_result(targets, e_theta, e_phi, freqs, n_point, stack)
+
+
+def _layered_face(terms, axis: str, bounds, waves, grid: Optional[_Grid]) -> np.ndarray:
+    """``(2, n_dir)``: the reaction ``integral (e_p . J - h_p . M) dS`` of one
+    face's current terms with the stack's field, for the incident
+    polarizations theta-hat and phi-hat. A face normal to the stack axis
+    sits in one layer: its in-plane transform is the homogeneous kernel's
+    (with ``k_H r`` per direction), times each wave of that layer at its
+    normal position. A face parallel to it is transformed along its other
+    in-plane axis by one matrix product, then summed along the stack axis
+    layer by layer (:func:`~photonhub.analysis._far_field_layers.layer_pieces`:
+    each piece from its own samples, cut at the interfaces), each wave's
+    exponential at the samples' own positions."""
+    from . import _far_field_layers as _lay
+
+    a = "xyz"[waves.axis]
+    t1, t2 = _TRANSVERSE[axis]
+    g = waves.g
+    n_dir = g.shape[0]
+    out = np.zeros((2, n_dir), dtype=np.complex128)
+    i1, i2, im = "xyz".index(t1), "xyz".index(t2), "xyz".index(axis)
+    for name, vals, c1_um, c2_um, n_um in terms:
+        comp = "xyz".index(name[1])
+        coef = waves.E if name[0] == "J" else -waves.H           # e . J - h . M
+        c1 = np.asarray(c1_um, dtype=np.float64) * 1e-6
+        c2 = np.asarray(c2_um, dtype=np.float64) * 1e-6
+        n_m = float(n_um) * 1e-6
+        chunk = max(1, int(_SEPARABLE_CHUNK // max(c1.size, c2.size, 1)))
+        if axis == a:
+            w = (_term_widths(c2, bounds.get(t2), c1, t2, grid)[:, None]
+                 * _term_widths(c1, bounds.get(t1), c2, t1, grid)[None, :])
+            gT = (vals * w).T                                        # [n1, n2]
+            j = int(waves.layer_of(np.array([n_m]))[0])
+            for lo in range(0, n_dir, chunk):
+                hi = min(lo + chunk, n_dir)
+                p1 = np.exp(-1j * np.outer(g[lo:hi, i1], c1))
+                p2 = np.exp(-1j * np.outer(g[lo:hi, i2], c2))
+                t = np.einsum("dj,dj->d", p1 @ gT, p2)
+                for w_ in range(2):
+                    b = np.exp(1j * waves.G[j, w_, lo:hi] * (n_m - waves.Z[j, w_, lo:hi]))
+                    out[:, lo:hi] += coef[j, w_, :, comp, lo:hi] * (b * t)[None, :]
+            continue
+        if a == t1:              # values are [i_t2, i_t1]: the stack along axis 1
+            zc, bc, ib = c1, c2, i2
+            wb = _term_widths(c2, bounds.get(t2), c1, t2, grid)
+            m = vals * wb[:, None]                                   # [n_b, n_z]
+        else:
+            zc, bc, ib = c2, c1, i1
+            wb = _term_widths(c1, bounds.get(t1), c2, t1, grid)
+            m = (vals * wb[None, :]).T                               # [n_b, n_z]
+        clip = bounds.get(a)
+        if clip is None:
+            raise ValueError(
+                f"far_field: the face normal to {axis} crosses planar layers along {a} "
+                "but no box bounds it along that axis; a projection through planar "
+                "layers needs a closed box")
+        pieces = _lay.layer_pieces(zc, waves.interfaces_m, clip)
+        for lo in range(0, n_dir, chunk):
+            hi = min(lo + chunk, n_dir)
+            pb = np.exp(-1j * np.outer(g[lo:hi, ib], bc))           # [nd, n_b]
+            p = (pb @ m) * np.exp(-1j * g[lo:hi, im] * n_m)[:, None]  # [nd, n_z]
+            for j, idx, wz in pieces:
+                pj = p[:, idx] * wz[None, :]
+                for w_ in range(2):
+                    ex = np.exp(1j * waves.G[j, w_, lo:hi][:, None]
+                                * (zc[idx][None, :] - waves.Z[j, w_, lo:hi][:, None]))
+                    s = np.sum(ex * pj, axis=1)
+                    out[:, lo:hi] += coef[j, w_, :, comp, lo:hi] * s[None, :]
+    return out
+
+
+def _layered_result(targets: "_Targets", e_theta: np.ndarray, e_phi: np.ndarray, freqs,
+                    n_point: np.ndarray, stack: _StackSpec) -> FarField:
+    """The :class:`FarField` of a projection through planar layers: as
+    :func:`_far_result`, with ``n_medium`` the index of the half space each
+    point lies in, ``(n_freq, n_point)`` (a k-space point with no direction
+    takes the side its grid faces along the stack axis, else the upper
+    one), and the phase reference moved with each point's own wavenumber."""
+    f = np.asarray(freqs, dtype=np.float64)
+    live = targets.live
+    if targets.origin is not None:
+        k = n_point * (2.0 * np.pi * f / C0)[:, None]
+        shift = targets.rhat[live] @ (targets.origin * 1e-6)
+        phase = np.exp(1j * k * shift[None, :])
+        e_theta, e_phi = e_theta * phase, e_phi * phase
+    n_full = n_point
+    if not np.all(live):
+        below = (targets.meta.get("plane_axis") == stack.axis
+                 and targets.meta.get("direction") == "-")
+        side = np.array([stack.layers_at(fr)[0 if below else -1] for fr in f])
+        n_full = np.repeat(side[:, None], live.size, axis=1)
+        n_full[:, live] = n_point
+        full_t = np.full((f.size, live.size), np.nan + 1j * np.nan)
+        full_p = full_t.copy()
+        full_t[:, live], full_p[:, live] = e_theta, e_phi
+        e_theta, e_phi = full_t, full_p
+    return _result(targets, f, e_theta, e_phi, n_full)
 
 
 # --- the medium radiated into ------------------------------------------------
@@ -3504,7 +3853,10 @@ def _projection_index(n_medium, simulation, face_specs, freqs: np.ndarray
         box_problem = None
         if bad:
             box_problem = ("closed-surface far_field needs every face in one "
-                           "homogeneous medium, but " + "; ".join(bad))
+                           "homogeneous medium, but " + "; ".join(bad) + ". A box "
+                           "across planar layers (spanning the domain) projects "
+                           "through them when declared as a closed "
+                           "FarFieldMonitor.box")
         elif any(not np.allclose(n_s, sampled[0][0], rtol=1e-9, atol=0.0)
                  for n_s, _, _, _ in sampled[1:]):
             listing = "; ".join(f"{w}: index {_fmt(n_s)}"
@@ -3513,8 +3865,9 @@ def _projection_index(n_medium, simulation, face_specs, freqs: np.ndarray
                 "closed-surface far_field needs every face in one homogeneous "
                 f"medium, but the faces sit in different media ({listing}). A "
                 "box that straddles an interface radiates into a layered "
-                "space, which needs the layered Green's function; enclose the "
-                "source in one medium")
+                "space: declare it as a closed FarFieldMonitor.box across the "
+                "interface (planar layers spanning the domain), which projects "
+                "through the layers, or enclose the source in one medium")
         if box_problem is not None:
             if n_medium is None:
                 # The default keeps the earlier numbers: say so, do not refuse.
