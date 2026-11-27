@@ -297,6 +297,15 @@ def service_reason(detail: Any, *, secret: Optional[str] = None) -> str:
     return text
 
 
+def _bearer(req) -> Optional[str]:
+    """The key ``req`` carries: what its refusal must not show, also once
+    another request sharing the config has replaced the configured key."""
+    value = req.get_header("Authorization")
+    if isinstance(value, str) and value.startswith("Bearer "):
+        return value[len("Bearer "):] or None
+    return None
+
+
 def _refusal_message(method: str, path: str, status: int, detail: Any,
                      secret: Optional[str]) -> str:
     try:
@@ -340,7 +349,8 @@ class HttpClient:
         # Request header is copied by urllib's redirect handler, which would
         # disclose the API bearer token cross-origin. Unredirected headers are
         # sent to the API origin but deliberately omitted from redirected
-        # requests.
+        # requests. No local variable holds the key, so a traceback that
+        # shows its frames' variables never shows it.
         req.add_unredirected_header(
             "Authorization", f"Bearer {self.cfg.api_key}")
         max_attempts = _RETRIES if method == "GET" and retry else 1
@@ -350,24 +360,33 @@ class HttpClient:
             # A key from the photonhub login sign-in is minted again once
             # when the service stops accepting it. A 401 is a refusal before
             # any work, so sending the request again cannot duplicate a job.
-            if exc.status_code != 401 or not self._reauthorize():
+            # The refused key is the one this request carried: requests
+            # sharing this config may have replaced the configured one.
+            if exc.status_code != 401 or not self._reauthorize(_bearer(req)):
                 raise
         req.add_unredirected_header(
             "Authorization", f"Bearer {self.cfg.api_key}")
         return self._send(req, method, path, max_attempts, deadline)
 
-    def _reauthorize(self) -> bool:
-        """Replace a refused sign-in key with a newly minted one."""
+    def _reauthorize(self, refused: Optional[str]) -> bool:
+        """Configure the sign-in key to retry with after the service refused
+        ``refused`` (HTTP 401); False when there is none.
+
+        ``refused`` is the key the request carried, not the configured key:
+        when requests sharing this config, or other processes sharing the
+        sign-in, are refused together, the sign-in mints one replacement
+        under its lock and the others find it there, instead of replacing,
+        and revoking, a key that works."""
         service = getattr(self.cfg, "_signin_service", None)
-        if not service:
+        if not service or not refused:
             return False
         from .. import _signin
 
         try:
-            key = _signin.remint_cloud_key(service, self.cfg.api_key)
+            key = _signin.remint_cloud_key(service, refused)
         except _signin.SignInError as exc:
             raise CloudError(str(exc), status_code=401) from exc
-        if not key or key == self.cfg.api_key:
+        if not key or key == refused:
             return False
         self.cfg.api_key = key
         return True
@@ -407,7 +426,7 @@ class HttpClient:
                     continue
                 raise CloudError(
                     _refusal_message(method, path, e.code, detail,
-                                     self.cfg.api_key),
+                                     _bearer(req) or self.cfg.api_key),
                     status_code=e.code, body=detail)
             except urllib.error.URLError as e:
                 last = e

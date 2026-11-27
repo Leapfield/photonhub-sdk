@@ -23,7 +23,14 @@ quotes:
   call stops before any request and says to pass ``solver=`` or install a
   release solver. The service
   still decides: a commit it has not approved for that GPU is refused with
-  its own reason. The SDK carries no commit of its own.
+  its own reason. The SDK carries no commit of its own. That refusal ("not
+  an approved release", meaning this GPU does not take this build) then says
+  what to do (:func:`explain_solver_refusal`): run ``photonhub upgrade``, and
+  if that says up to date pass a build the GPU runs, when the commit came
+  from this computer's solver (it is marked :class:`InstalledSolverCommit`);
+  start a new study path when a resumed study keeps its recorded build
+  (:class:`StudySolverCommit`); pass the current release's solver when the
+  caller named one.
 
 A call resolves once, before its quote, and submits with the same pair, so
 the quote it binds stays valid; a batch resolves once for all its entries.
@@ -33,6 +40,7 @@ its ``solver`` as given.
 
 from __future__ import annotations
 
+import contextlib
 import re
 import time
 from typing import Optional
@@ -57,6 +65,68 @@ _RELEASE_SOLVER = (
 _LEAD = ("a cloud GPU run with solver=None sends the commit of the locally "
          "installed solver")
 _NO_REQUEST = "No request was sent."
+
+#: The service's refusal of a solver commit its managed GPU does not run: HTTP
+#: 400 with this detail and no error code. It says only that this GPU does
+#: not take this build, not that the build is old.
+UNAPPROVED_SOLVER = "the managed GPU solver commit is not an approved release"
+_UPGRADE_FROM_INSTALLED = ("This cloud GPU does not run this computer's solver build. Run "
+                           "`photonhub upgrade`; if it says up to date, pass solver= with a build "
+                           "that GPU runs.")
+_UPGRADE_FROM_EXPLICIT = ("pass the current release's solver, or run `photonhub upgrade` and "
+                          "omit solver=.")
+_STUDY_BUILD = ("this study keeps the solver build it started with ({build}), and this cloud GPU "
+                "does not run it. Its finished jobs can still be collected; to run new jobs, use "
+                "a new study path, with solver=None after `photonhub upgrade` or with a build "
+                "that GPU runs.")
+
+
+class InstalledSolverCommit(str):
+    """A solver commit read from this computer's installed solver: the
+    default ``solver`` of a cloud GPU call. A plain ``str`` everywhere; the
+    type only says where it came from."""
+
+    __slots__ = ()
+
+
+class StudySolverCommit(str):
+    """The solver build a cloud study recorded and keeps for every job it
+    submits (``ph.study`` refuses another build for the same directory). A
+    plain ``str`` everywhere; the type only says where it came from."""
+
+    __slots__ = ()
+
+
+def _unapproved(exc: CloudError) -> bool:
+    body = exc.body.strip().rstrip(".") if isinstance(exc.body, str) else None
+    return exc.status_code == 400 and body == UNAPPROVED_SOLVER
+
+
+@contextlib.contextmanager
+def explain_solver_refusal(solver):
+    """Around a quote or a submission: a refusal of ``solver`` as not an
+    approved release (a plain :class:`CloudError`, HTTP 400, that detail with
+    or without a final period) is raised again, with the same status, body,
+    job id and other attributes, and what to do: ``photonhub upgrade`` for
+    the installed solver's commit, a new study path for a study's recorded
+    build, and for a commit the caller passed, the current release's solver.
+    Any other error passes unchanged."""
+    try:
+        yield
+    except CloudError as exc:
+        if type(exc) is not CloudError or solver is None or not _unapproved(exc):
+            raise
+        if isinstance(solver, InstalledSolverCommit):
+            message = f"{exc}. {_UPGRADE_FROM_INSTALLED}"
+        elif isinstance(solver, StudySolverCommit):
+            message = f"{exc}; {_STUDY_BUILD.format(build=solver[:12])}"
+        else:
+            message = f"{exc}; {_UPGRADE_FROM_EXPLICIT}"
+        explained = CloudError(message, status_code=exc.status_code, body=exc.body,
+                               job_id=exc.job_id)
+        explained.__dict__.update({key: value for key, value in vars(exc).items()
+                                   if key not in ("status_code", "body", "job_id")})
+        raise explained from exc
 
 
 def is_gpu_device(device: Optional[str]) -> bool:
@@ -107,7 +177,7 @@ def installed_solver_commit(*, closing: str = _NO_REQUEST) -> str:
             "answer `phsolver info` with one. Pass solver='<full commit>' "
             f"explicitly, or install {_RELEASE_SOLVER}. {closing}")
     if isinstance(sha, str) and _FULL_COMMIT.fullmatch(sha):
-        return sha
+        return InstalledSolverCommit(sha)
     if isinstance(sha, str) and _SHORT_COMMIT.fullmatch(sha):
         raise CloudError(
             f"{_LEAD}, and this solver build ({path}) reports a short build "

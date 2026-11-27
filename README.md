@@ -12,8 +12,9 @@ results. Running a
 simulation needs the `phsolver` engine or a cloud account, and both come
 with an invitation. There is no public signup. To request an invitation,
 join the waitlist at [leapfield.ai](https://leapfield.ai/#request). Local
-CPU runs need a license, which `photonhub login` sets up. They are free for
-education accounts and for invited closed-test testers until their
+runs need a license, which `photonhub login` sets up. It renews itself while
+you use the solver and allows offline runs for up to 30 days. Local runs are
+free for education accounts, and for invited closed-test testers until their
 invitation ends; other accounts start with a 30-day trial. Invitations come
 with starter cloud credit.
 
@@ -73,21 +74,47 @@ Run `photonhub` as `.venv\Scripts\photonhub.exe` unless the environment is
 activated.
 
 That installs the full scripting client: build simulations, estimate cost
-and read results, with no compiler. Running needs one of two things, both
-by invitation. **Cloud GPU** runs
+and read results, with no compiler. Running needs a local solver or a cloud
+account, both by invitation. Sign in once for both:
+
+```sh
+photonhub login
+```
+
+The command shows a short code. Approve it in a browser on any device.
+
+**Local** runs (`ph.run_local`) need the `phsolver` engine binary, which pip
+does not ship. Signed in on an account with local solver access, install it:
+
+```sh
+photonhub install
+```
+
+It downloads the CPU-only solver for this computer over https and checks
+it. It shows the solver's terms and asks you to accept them. Then it
+installs the solver and activates its license. Off a terminal, such as in a
+notebook, add `--accept-terms`. The command covers macOS 14 or later on
+Apple Silicon, x86-64 Linux with glibc 2.28 or later, and Windows through
+WSL. `photonhub upgrade` is the same command. Run it later to move the
+client and the solver to the version your account is offered.
+
+If you already have a solver archive, install it with
+`photonhub install-solver --archive <file> --sha256 <digest>`, then run
+`photonhub login`. The
+[headless guide](https://leapfield.ai/docs/get-started/headless-solver/)
+shows both routes.
+
+A local run can contact the PhotonHub service to refresh the saved sign-in
+and to activate or renew the solver license. That contact carries no
+simulation inputs or results.
+
+**Cloud GPU** runs
 (`ph.cloud.run_quoted(sim, device=..., solver=..., max_usd=...)`) need a
-beta account and its SDK key. Without a local release solver, pass
+beta account. After `photonhub login` they need no key. On a cluster or in
+CI, set an SDK key instead. Without a local release solver, pass
 `solver=` with the solver build your invitation gives, or the call stops
 before any request. Pass `device=` as the
-[cloud guide](https://leapfield.ai/docs/guides/cloud/) shows. **Local** runs
-(`ph.run_local`) need
-the `phsolver` engine binary, which pip does not ship. Invited beta
-participants receive the standalone, CPU-only headless solver archive for
-macOS 14 or later on Apple Silicon or Linux x86-64. Install it with
-`photonhub install-solver --archive <file> --sha256 <digest>`, or point
-`$PHOTONHUB_SOLVER` at it or put it on `PATH`. When the desktop app ships,
-its solver copy will be locked to the app and will not be a standalone
-command.
+[cloud guide](https://leapfield.ai/docs/guides/cloud/) shows.
 
 Optional extras: `photonhub[viz]` (interactive/3D plots), `[gds]` (GDSII
 import/export), `[hdf5]` (HDF5 result export), `[replicate]`, `[notebook]`,

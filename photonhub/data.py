@@ -75,6 +75,8 @@ non-colocated Yee values).
 import hashlib
 import json
 import math
+import os
+import re
 import warnings
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Union
@@ -499,6 +501,55 @@ class SimulationMismatchError(ValueError):
     copy when this is raised."""
 
 
+class ResultMismatchError(ValueError):
+    """A result holds files of more than one run: the simulation saved with
+    the monitor data (``sim.json`` beside it, or the copy in an HDF5 file) is
+    not the input its manifest records running, or a monitor file or
+    ``sim.json`` was replaced after the result was opened. Two runs given one
+    ``output_dir``, or a run stopped early in a reused one, leave a directory
+    like this; reading it would put one simulation on another's fields, so
+    :class:`RunResult` and :func:`~photonhub.convert_to_hdf5` refuse."""
+
+
+#: The digest a solver records for the input file it ran
+#: (``provenance.input_sha256``): 64 hexadecimal digits.
+_INPUT_DIGEST = re.compile(r"[0-9a-fA-F]{64}")
+
+
+def _is_input_digest(value) -> bool:
+    return isinstance(value, str) and _INPUT_DIGEST.fullmatch(value) is not None
+
+
+def _text_form(raw: bytes) -> bytes:
+    """``raw`` with LF line endings and no final newline: what a copy that
+    translated line endings, or an editor that added or removed the final
+    newline, leaves unchanged."""
+    return raw.rstrip(b"\r\n").replace(b"\r\n", b"\n")
+
+
+def _same_input(raw: bytes, recorded: str) -> bool:
+    """Whether ``raw`` is the input file whose SHA-256 the solver recorded,
+    also after a copy translated its line endings (CRLF and LF) or an editor
+    added or removed the final newline, which changes no simulation."""
+    recorded = recorded.lower()
+    lf = _text_form(raw)
+    crlf = lf.replace(b"\n", b"\r\n")
+    return any(hashlib.sha256(text).hexdigest() == recorded
+               for text in (raw, lf, lf + b"\n", crlf, crlf + b"\r\n"))
+
+
+def _file_identity(path: Path) -> Optional[tuple]:
+    """The directory entry ``path`` names, as far as a later read must see it
+    unchanged (device, inode, size, modification time); None when there is
+    none. A solver rewriting a file, or a run that removes and writes it
+    again, changes it."""
+    try:
+        st = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
 # What a reading does not depend on: the reader takes the time step and the step
 # count from the manifest, and a runner rewrites run.dft_shutoff for its device,
 # so a saved document can differ here from the simulation that asked for it.
@@ -581,7 +632,29 @@ class RunResult:
     script rebuilt on a newer SDK can land here, since the same text can build
     a different mesh: ``RunResult(path)`` reads such a result correctly from
     what was saved.
+
+    A result that holds more than one run's files is refused with
+    :class:`ResultMismatchError`: a ``sim.json``, beside the outputs or packed
+    in an HDF5 file, that is not the input the manifest records running (the
+    solver records the SHA-256 of the file it ran; translated line endings
+    and the final newline do not count), or, for a directory read through an
+    HDF5 file in it, a ``sim.json`` that is not the one packed in that file.
+    A monitor file or ``sim.json`` that a later run in the same directory
+    rewrote after this view was opened is refused when it is read through
+    the view, again or for the first time, while that rewrite is still in
+    place. Data already read is not protected: monitors are read through a
+    read-only memory map, so an array can be a view of its file, the later
+    run then changes its values, and if the later file is shorter, touching
+    the array can stop Python. Once a later run has rewritten a file and it
+    is then removed or replaced, data already read from it, read again
+    through the view too, may be the later run's, with no refusal.
+    ``.copy()`` what you keep, or give each run its own ``output_dir``.
     """
+
+    # False in _ViewerRunResult: the viewer applies its own rules to a result's
+    # files (geometry_status, the run ledger's digests) and reads them as they
+    # stand.
+    _verify_input = True
 
     def __init__(self, path: Union[str, Path], *, simulation=None,
                  client_state: bool = True):
@@ -660,8 +733,94 @@ class RunResult:
         self._cache: Dict[str, xr.DataArray] = {}
         self._norm_amplitude_known = False
         self._norm_amplitude: Optional[float] = None
+        # Each file as it was when this view was opened: a read later refuses
+        # one another run has written since (see _read_raw, simulation).
+        self._file_ids: Dict[str, Optional[tuple]] = {}
+        if self._verify_input and self._h5_path is None:
+            for name, entry in self._entries.items():
+                self._file_ids[name] = _file_identity(self.output_dir / entry["file"])
+            self._spec_id: Optional[tuple] = _file_identity(self.output_dir / "sim.json")
+            self._check_saved_input()
+        elif self._verify_input:
+            self._check_packed_record()
         if simulation is not None:
             self._check_simulation(simulation)
+
+    def _recorded_input(self) -> Optional[str]:
+        """The digest of the input the solver ran, as its manifest records
+        it; None when it records none (an older solver)."""
+        provenance = self.manifest.get("provenance")
+        recorded = provenance.get("input_sha256") if isinstance(provenance, dict) else None
+        return recorded if _is_input_digest(recorded) else None
+
+    def _check_packed_record(self) -> None:
+        """Refuse an HDF5 file whose packed ``sim_json`` is not the input its
+        packed manifest records running: it was packed from a directory that
+        held two runs' files."""
+        recorded = self._recorded_input()
+        packed = self._h5_sim_json() if recorded is not None else None
+        if packed is None:
+            return
+        raw = packed.encode("utf-8")
+        if _same_input(raw, recorded):
+            return
+        raise ResultMismatchError(
+            f"the monitor data in {self._h5_path} was not computed from the "
+            f"simulation packed with it: its manifest records the input "
+            f"{recorded.lower()[:12]}, and the packed sim.json is "
+            f"{hashlib.sha256(raw).hexdigest()[:12]}. It was packed from a "
+            "directory that held two runs' files, and reading them together "
+            "would put one simulation on another's fields. Run the simulation "
+            "again with its own output_dir and convert that result.")
+
+    def _check_saved_input(self) -> None:
+        """Refuse a raw directory whose ``sim.json`` is not the input its
+        manifest records running. A manifest without that record (an older
+        solver) or a directory without ``sim.json`` has nothing to check."""
+        recorded = self._recorded_input()
+        spec = self.output_dir / "sim.json"
+        if recorded is None or not spec.is_file():
+            return
+        try:
+            raw = spec.read_bytes()
+        except OSError:
+            return
+        self._spec_id = _file_identity(spec)
+        if _same_input(raw, recorded):
+            return
+        actual = hashlib.sha256(raw).hexdigest()
+        raise ResultMismatchError(
+            f"the monitor data in {self.output_dir} was not computed from the "
+            f"sim.json beside it: manifest.json records the input "
+            f"{recorded.lower()[:12]}, and sim.json is {actual[:12]}. Another run "
+            "wrote one of them (a later run in the same output_dir that stopped "
+            "before it wrote its results, or two runs at once), and reading them "
+            "together would put one simulation on another's fields. Run the "
+            "simulation again with its own output_dir. To read the monitor data "
+            "alone, without a simulation, move sim.json and client.json out of "
+            "the directory.")
+
+    def _check_packed_input(self, h5_path: Path, spec: Path) -> None:
+        """Refuse a directory read through an HDF5 file in it when the
+        ``sim.json`` beside that file is not the one packed in it: the
+        directory then belongs to a run whose results are not there."""
+        if not spec.is_file():
+            return
+        packed = self._h5_sim_json()
+        if packed is None:
+            return
+        try:
+            raw = spec.read_bytes()
+        except OSError:
+            return
+        if _text_form(raw) == _text_form(packed.encode("utf-8")):
+            return
+        raise ResultMismatchError(
+            f"{spec.parent} holds no manifest.json, and its sim.json is not the "
+            f"simulation packed in {h5_path.name}: the sim.json is a later run's "
+            "(one that stopped before it wrote its results, or is still "
+            f"running), and {h5_path.name} is another run's. Open the HDF5 file "
+            f"itself, RunResult({str(h5_path)!r}), to read the run it holds.")
 
     @property
     def _source(self) -> Path:
@@ -678,7 +837,10 @@ class RunResult:
         if path.is_dir() and not (path / "manifest.json").is_file():
             h5s = sorted(path.glob("*.h5"))
             if h5s:
-                return self._open_h5(h5s[0])
+                manifest = self._open_h5(h5s[0])
+                if self._verify_input:
+                    self._check_packed_input(h5s[0], path / "sim.json")
+                return manifest
         self.manifest_path = (path if path.name == "manifest.json"
                               else path / "manifest.json")
         if not self.manifest_path.is_file():
@@ -841,7 +1003,41 @@ class RunResult:
                     f"unknown monitor {name!r}; available: {self.monitor_names}"
                 )
             self._cache[name] = self._load(self._entries[name])
+        else:
+            # The cached array is a view of the file (a memory map), so a
+            # later run that rewrites the file rewrites it too.
+            self._refuse_rewritten(name, held=True)
         return self._cache[name]
+
+    def _refuse_rewritten(self, name: str, *, held: bool) -> None:
+        """Raise :class:`ResultMismatchError` when monitor ``name``'s file is
+        no longer the one this view opened (one ``stat``)."""
+        opened = getattr(self, "_file_ids", {})
+        if name not in opened:
+            return
+        path = self.output_dir / self._entries[name]["file"]
+        now, then = _file_identity(path), opened[name]
+        if now is None or now == then:
+            # gone (a temporary directory removed after the read, or a file
+            # never written): the read itself reports a missing file, and a
+            # cached view keeps the removed file's data
+            return
+        if held:
+            if then is None or now[:2] != then[:2]:
+                return      # another file now: the cached view keeps this one
+            raise ResultMismatchError(
+                f"monitor {name!r}: {path} was rewritten after this result read "
+                f"it (a later run wrote into {self.output_dir}), so it is not "
+                "this result's data. An array taken from this result earlier can "
+                "be a view of that file and then shows the later run's values. "
+                "Open the result again with RunResult(path) to read the later "
+                "run, keep .copy() of arrays you hold, or give each run its own "
+                "output_dir.")
+        raise ResultMismatchError(
+            f"monitor {name!r}: {path} changed after this result was opened, so "
+            f"it is not this result's data (a later run wrote into "
+            f"{self.output_dir}). Open the result again with RunResult(path) to "
+            "read the later run, or give each run its own output_dir.")
 
     def _whole_device_flux(self, name: str, raw: xr.DataArray, sim) -> xr.DataArray:
         """A flux as the whole, unfolded device reads it: the modeled part
@@ -970,6 +1166,15 @@ class RunResult:
                 return sim
             candidate = getattr(self, "output_dir", None)
             spec = candidate / "sim.json" if candidate is not None else None
+            now = _file_identity(spec) if spec is not None else None
+            # (a sim.json removed since, as a temporary directory is, reads
+            # as none, as before)
+            if now is not None and "_spec_id" in vars(self) and now != self._spec_id:
+                raise ResultMismatchError(
+                    f"{spec} changed after this result was opened, so it is not "
+                    f"the simulation of this result (a later run wrote into "
+                    f"{candidate}). Open the result again with RunResult(path) "
+                    "to read the later run, or give each run its own output_dir.")
             if spec is not None and spec.is_file():
                 sim = Simulation.from_file(spec)
                 if self._client_state:
@@ -1109,9 +1314,13 @@ class RunResult:
 
     def _sdk_that_ran(self) -> str:
         """The way to read what this SDK cannot: the same script on the SDK
-        that ran the job builds the simulation that ran, which passes."""
+        that ran the job builds the simulation that ran, which passes. A
+        result records the version of the solver that ran it and not the
+        SDK's, and the two can differ (from 0.1.9 the client has a version
+        of its own), so the solver's version is named as the solver's."""
         solver = self.provenance.get("solver_version")
-        ran = f"the SDK that ran it (solver {solver})" if solver else "the SDK that ran it"
+        ran = (f"the SDK that ran it (the result records the solver's version, {solver}, "
+               "not the SDK's)" if solver else "the SDK that ran it")
         return f"{ran}, build the simulation there and pass it as simulation="
 
     def _keeps_client_record(self) -> bool:
@@ -1236,7 +1445,9 @@ class RunResult:
         beam's ``power_watts``, are the whole device's power), and normalize it against a
         reference run of your own, for example the same beam launched into
         the bare background with a :class:`~photonhub.PowerMonitor` across
-        its path."""
+        its path. On a graded mesh, including ``auto_mesh``, such a ratio of
+        a mode's power to a beam's can be off by a few percent (see the known
+        limitations)."""
         from .analysis.mode_devices import transmission_spectrum
 
         sim = self.simulation
@@ -1415,6 +1626,7 @@ class RunResult:
                     f"monitor {name!r} has an unsafe result filename: "
                     f"{filename!r}")
             bin_path = self.output_dir / filename
+            self._refuse_rewritten(name, held=False)
             if bin_path.is_symlink() or not bin_path.is_file():
                 raise ValueError(
                     f"monitor {name!r}: result file is missing or unsafe: "
@@ -1652,3 +1864,13 @@ class RunResult:
                   "wlen_um": ("f", _wlen_um(freqs), {"units": "um"})}
         return xr.DataArray(data, dims=_FLUX_DIMS, coords=coords, attrs=attrs,
                             name=name)
+
+
+class _ViewerRunResult(RunResult):
+    """A :class:`RunResult` for the viewer, which applies its own rules to the
+    files of a result: a ``sim.json`` that is not the recorded input gives no
+    geometry or settings (``viz.service.geometry_status``), and a sealed
+    run's files are checked against the digests its ledger recorded. It opens
+    and reads the directory as it stands, as before."""
+
+    _verify_input = False

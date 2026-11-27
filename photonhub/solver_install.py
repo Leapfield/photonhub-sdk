@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._env import env
+from ._folders import PARENT_MODE, make_folders
 
 __all__ = [
     "SolverInstallError",
@@ -64,6 +65,24 @@ _MAX_EXPANDED_BYTES = 512 * 1024 * 1024
 _MAX_MEMBERS = 512
 _COPY_CHUNK = 1 << 20
 
+#: Modes the installer creates folders and files in the solver home with.
+#: None has a group or other write bit, so whatever the umask (0002 on many
+#: Linux systems) nobody else can write there, and the umask can only make
+#: them stricter: whoever can write there decides which binary the client
+#: runs. Nothing is chmod-ed after it is made.
+_FOLDER_MODE = PARENT_MODE
+_FILE_MODE = 0o644
+_EXECUTABLE_MODE = 0o755
+_OTHERS_WRITE = stat.S_IWGRP | stat.S_IWOTH
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_BINARY = getattr(os, "O_BINARY", 0)
+#: What the installer keeps in the solver home, besides ``versions/``. The
+#: terms record is written by ``photonhub upgrade`` (``_upgrade.TERMS_RECORD``).
+_HOME_FILES = ("current.json", "terms.json")
+#: How deep the tightening walks into ``versions/``; an install is a few
+#: levels deep.
+_MAX_TIGHTEN_DEPTH = 32
+
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 # One directory-name component taken from provenance.json (version, git_sha).
 # Letters, digits and ``. _ + -`` only, so it can never carry a separator, a
@@ -83,8 +102,16 @@ def solver_home() -> Path:
     directory and made absolute. The directory, and the pointer file in it,
     must be writable only by you: whoever can write to them decides which
     binary your client runs, so do not point this at a group-writable shared
-    directory. This is not enforced; ``photonhub which-solver`` warns when it
-    finds otherwise (:func:`writable_by_others`).
+    directory. The installer creates what it puts there writable only by
+    you, whatever the umask. Each install, link or ``photonhub upgrade`` also
+    takes write permission for the group and others away from the home, its
+    ``current.json`` and ``terms.json`` and everything under ``versions/``,
+    for what you own, so a home a client before 0.1.9 left group-writable is
+    closed again; with the default home, its parent ``~/.cache/photonhub``
+    too. That holds for a home set with ``$PHOTONHUB_SOLVER_HOME`` as well.
+    ``photonhub which-solver`` warns when it finds the home, the pointer or
+    the default home's parent writable by others (:func:`writable_by_others`),
+    for instance a home that is a link, which is never changed.
     """
     override = env("SOLVER_HOME")
     if override:
@@ -92,8 +119,16 @@ def solver_home() -> Path:
     return Path.home() / ".cache" / "photonhub" / "solver"
 
 
+def _default_home() -> bool:
+    """Whether the solver home is the default ``~/.cache/photonhub/solver``,
+    whose parent PhotonHub makes too."""
+    return not env("SOLVER_HOME")
+
+
 def writable_by_others() -> list:
-    """The solver home and pointer file, if either is group- or world-writable.
+    """The solver home and pointer file, if either is group- or world-writable,
+    and, for the default home, its parent ``~/.cache/photonhub``: whoever can
+    write there can put another folder in the home's place.
 
     POSIX only; on Windows access control lists decide this and the list is
     always empty. Missing paths are skipped.
@@ -101,7 +136,9 @@ def writable_by_others() -> list:
     if os.name != "posix":
         return []
     found = []
-    for path in (solver_home(), _pointer_path()):
+    home = solver_home()
+    parent = [home.parent] if _default_home() else []
+    for path in (*parent, home, _pointer_path()):
         try:
             mode = path.stat().st_mode
         except OSError:
@@ -109,6 +146,195 @@ def writable_by_others() -> list:
         if mode & (stat.S_IWGRP | stat.S_IWOTH):
             found.append(path)
     return found
+
+
+def _make_folder(path: Path) -> None:
+    """``mkdir -p path``, each folder it makes with mode 0o755 under the
+    umask, so none is writable by others (:func:`_folders.make_folders`)."""
+    make_folders(path, _FOLDER_MODE)
+
+
+def _create(path: Path, mode: int) -> int:
+    """A descriptor on a new file at ``path``, for writing, made with ``mode``
+    under the umask. Anything already there, a link included, is refused
+    (:class:`FileExistsError`)."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_BINARY
+    return os.open(path, flags, mode)
+
+
+def _write_file(path: Path, text: str) -> None:
+    """Replace ``path`` with ``text`` atomically, made with mode 0o644 under
+    the umask, so never writable by others."""
+    tmp = path.with_name(path.name + ".tmp")
+    # One left by an interrupted write keeps its own mode, and could be a
+    # link: start from a new file, created exclusively so none is followed.
+    tmp.unlink(missing_ok=True)
+    with os.fdopen(_create(tmp, _FILE_MODE), "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.replace(tmp, path)
+
+
+#: Whether this system can walk a tree through folder descriptors (read at
+#: import, as ``os.fwalk`` does).
+_DESCRIPTOR_WALK = (os.name == "posix" and {os.open, os.stat} <= os.supports_dir_fd
+                    and os.scandir in os.supports_fd)
+
+
+def _owned(info: os.stat_result, *, folder: bool) -> bool:
+    """A folder, or a regular file with no other name, the current user owns.
+
+    A file with a second hard link may be one outside the home as well, so it
+    is left alone."""
+    if info.st_uid != os.geteuid():
+        return False
+    if folder:
+        return stat.S_ISDIR(info.st_mode)
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+
+def _open_owned(name: Union[str, Path], *, dir_fd: Optional[int],
+                folder: bool) -> Optional[int]:
+    """A descriptor on ``name`` (relative to ``dir_fd`` when given) when it is
+    an entry :func:`_owned` accepts, opened without following a link and
+    checked to be the entry looked at; ``None`` otherwise."""
+    try:
+        before = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except (OSError, ValueError):
+        return None
+    if not _owned(before, folder=folder):
+        return None
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if folder:
+        flags |= os.O_DIRECTORY
+    try:
+        descriptor = os.open(name, flags, dir_fd=dir_fd)
+    except (OSError, ValueError):
+        return None
+    try:
+        found = os.fstat(descriptor)
+    except OSError:
+        found = None
+    if (found is None or not _owned(found, folder=folder)
+            or (found.st_dev, found.st_ino) != (before.st_dev, before.st_ino)):
+        os.close(descriptor)
+        return None
+    return descriptor
+
+
+def _clear_others_write(descriptor: int) -> bool:
+    """``chmod go-w`` through ``descriptor``: whether the mode changed. A file
+    system that refuses the change is left as it is."""
+    try:
+        mode = stat.S_IMODE(os.fstat(descriptor).st_mode)
+        if not mode & _OTHERS_WRITE:
+            return False
+        os.fchmod(descriptor, mode & ~_OTHERS_WRITE)
+        return True
+    except OSError:
+        return False
+
+
+def _close_file(name: str, path: Path, changed: list, *, dir_fd: int) -> None:
+    descriptor = _open_owned(name, dir_fd=dir_fd, folder=False)
+    if descriptor is None:
+        return
+    try:
+        if _clear_others_write(descriptor):
+            changed.append(path)
+    finally:
+        os.close(descriptor)
+
+
+def _close_tree(descriptor: int, path: Path, changed: list, depth: int = 0) -> None:
+    """Close the open folder ``descriptor`` (at ``path``) and all it holds.
+
+    Top down, and through folder descriptors only: each folder is closed to
+    others before what it holds is looked at, and nothing is reached by its
+    path again, so a folder swapped for a link meanwhile cannot lead the walk
+    elsewhere.
+    """
+    if _clear_others_write(descriptor):
+        changed.append(path)
+    if depth >= _MAX_TIGHTEN_DEPTH:
+        return
+    entries = []
+    try:
+        with os.scandir(descriptor) as listing:
+            for entry in listing:
+                try:
+                    entries.append((entry.name, entry.is_dir(follow_symlinks=False)))
+                except OSError:
+                    continue
+    except OSError:
+        return
+    for name, is_folder in entries:
+        if not is_folder:
+            _close_file(name, path / name, changed, dir_fd=descriptor)
+            continue
+        child = _open_owned(name, dir_fd=descriptor, folder=True)
+        if child is not None:
+            try:
+                _close_tree(child, path / name, changed, depth + 1)
+            finally:
+                os.close(child)
+
+
+def _tighten_home() -> list:
+    """Take write permission for the group and others away from what the
+    installer keeps in the solver home.
+
+    That is the home itself, ``current.json``, ``terms.json``, and
+    ``versions/`` with everything in it; with the default home, its parent
+    ``~/.cache/photonhub`` as well (that folder only, not what it holds).
+    Only folders, and regular files with a single name, that the current
+    user owns are changed, and only their group and other write bits. Links
+    are never followed, the walk goes through folder descriptors, and
+    nothing else in the home or outside it is touched (a solver recorded
+    with :func:`link_solver` stays as it is). An entry that cannot be changed
+    is left alone; ``which-solver`` still warns then. A home that is not a
+    folder of yours, a link for instance, is left entirely. Returns the paths
+    changed; POSIX only, and nothing where folder descriptors are missing.
+    """
+    if not _DESCRIPTOR_WALK:
+        return []
+    home = solver_home()
+    changed = []
+    parent = (_open_owned(str(home.parent), dir_fd=None, folder=True)
+              if _default_home() else None)
+    if parent is None:
+        descriptor = _open_owned(str(home), dir_fd=None, folder=True)
+    else:
+        try:
+            if _clear_others_write(parent):
+                changed.append(home.parent)
+            descriptor = _open_owned(home.name, dir_fd=parent, folder=True)
+        finally:
+            os.close(parent)
+    if descriptor is None:
+        return changed
+    try:
+        if _clear_others_write(descriptor):
+            changed.append(home)
+        for name in _HOME_FILES:
+            _close_file(name, home / name, changed, dir_fd=descriptor)
+        versions = _open_owned("versions", dir_fd=descriptor, folder=True)
+        if versions is not None:
+            try:
+                _close_tree(versions, home / "versions", changed)
+            finally:
+                os.close(versions)
+    finally:
+        os.close(descriptor)
+    return changed
+
+
+def _prepare_home() -> Path:
+    """The solver home, created if missing (:func:`_make_folder`) and closed
+    to others (:func:`_tighten_home`), before an install or a link."""
+    home = solver_home()
+    _make_folder(home)
+    _tighten_home()
+    return home
 
 
 def _pointer_path() -> Path:
@@ -237,7 +463,9 @@ def _safe_members(tar: tarfile.TarFile):
 
 
 def _extract(archive: Path, dest: Path) -> None:
-    dest.mkdir(parents=True, exist_ok=False)
+    # Folders and files are made with the installer's modes under the umask,
+    # never the archive's: no group or other write, whatever either says.
+    dest.mkdir(mode=_FOLDER_MODE)
     try:
         with tarfile.open(archive, "r:gz") as tar:
             for member in _safe_members(tar):
@@ -248,24 +476,25 @@ def _extract(archive: Path, dest: Path) -> None:
                     raise SolverInstallError(
                         f"archive escapes the destination: {member.name!r}")
                 if member.isdir():
-                    target.mkdir(parents=True, exist_ok=True)
+                    _make_folder(target)
                     continue
-                target.parent.mkdir(parents=True, exist_ok=True)
+                _make_folder(target.parent)
                 source = tar.extractfile(member)
                 if source is None:
                     raise SolverInstallError(
                         f"unreadable file in archive: {member.name!r}")
+                # Carry the executable bit and nothing else from the archive.
+                mode = _EXECUTABLE_MODE if member.mode & stat.S_IXUSR else _FILE_MODE
                 try:
-                    with source, target.open("xb") as handle:
-                        shutil.copyfileobj(source, handle, _COPY_CHUNK)
+                    descriptor = _create(target, mode)
                 except FileExistsError as exc:
                     # Exclusive creation also refuses a pre-existing symlink at
                     # the destination instead of following it out of the tree.
+                    source.close()
                     raise SolverInstallError(
                         f"archive names {member.name!r} more than once") from exc
-                # Carry the executable bit and nothing else from the archive.
-                mode = 0o755 if member.mode & stat.S_IXUSR else 0o644
-                target.chmod(mode)
+                with source, os.fdopen(descriptor, "wb") as handle:
+                    shutil.copyfileobj(source, handle, _COPY_CHUNK)
     except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile) as exc:
         raise SolverInstallError(
             "not a readable solver archive. The download may be truncated, or "
@@ -357,8 +586,6 @@ def _install_name(provenance: Optional[dict]) -> str:
 
 def _record(solver: Path, *, source: str, provenance: Optional[dict],
             checked: Optional[list] = None) -> dict:
-    home = solver_home()
-    home.mkdir(parents=True, exist_ok=True)
     record = {
         "path": str(solver),
         "source": source,
@@ -370,11 +597,15 @@ def _record(solver: Path, *, source: str, provenance: Optional[dict],
         for key in ("version", "git_sha", "platform", "macos_floor"):
             if key in provenance:
                 record[key] = provenance[key]
-    pointer = _pointer_path()
-    tmp = pointer.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(pointer)
+    _write_pointer(record)
     return record
+
+
+def _write_pointer(record: dict) -> None:
+    """Replace the pointer file with ``record``, atomically, mode 0o644."""
+    pointer = _pointer_path()
+    _make_folder(pointer.parent)
+    _write_file(pointer, json.dumps(record, indent=2) + "\n")
 
 
 def install_archive(archive: Union[str, Path], *,
@@ -408,8 +639,7 @@ def _install(archive: Path, *, expected_sha256: Optional[str], force: bool,
                 f"{expected}, got {actual}. Do not use this download.")
         checked.append("sha256")
 
-    home = solver_home()
-    home.mkdir(parents=True, exist_ok=True)
+    home = _prepare_home()
     staging = Path(tempfile.mkdtemp(prefix="install-", dir=str(home)))
     payload = staging / "payload"
     try:
@@ -419,10 +649,13 @@ def _install(archive: Path, *, expected_sha256: Optional[str], force: bool,
         if provenance is not None:
             checked.append("provenance")
         if not _is_executable(solver):
-            solver.chmod(0o755)
+            # Execute wherever it may be read, nothing more: in the private
+            # staging folder, so no one else can swap the file meanwhile.
+            mode = stat.S_IMODE(solver.stat().st_mode)
+            solver.chmod(mode | (mode & 0o444) >> 2)
 
         versions = home / "versions"
-        versions.mkdir(parents=True, exist_ok=True)
+        _make_folder(versions)
         destination = versions / _install_name(provenance)
         # The name was validated above; this checks the resolved result too,
         # before anything is deleted or moved: it must be a direct child of
@@ -538,7 +771,7 @@ def install_url(url: str, *, expected_sha256: Optional[str] = None,
     if token:
         request.add_unredirected_header("Authorization", f"Bearer {token}")
     home = solver_home()
-    home.mkdir(parents=True, exist_ok=True)
+    _make_folder(home)
     descriptor, name = tempfile.mkstemp(
         prefix="download-", suffix=".tar.gz", dir=str(home))
     os.close(descriptor)
@@ -583,6 +816,7 @@ def link_solver(path: Union[str, Path]) -> dict:
             if not isinstance(provenance, dict):
                 provenance = None
             break
+    _prepare_home()
     return _record(solver.resolve(), source="link", provenance=provenance)
 
 

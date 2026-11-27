@@ -215,7 +215,9 @@ class GaussianBeam:
     component along ``axis`` is ignored); ``None`` is the domain centre, and
     on an axis with a symmetry plane the symmetry plane. ``power_watts`` is the
     beam power through its plane in watts, as a :class:`~photonhub.PowerMonitor`
-    reads it; with symmetry planes it is the whole device's power, like a port
+    reads it on a uniform mesh; on a graded mesh, including ``auto_mesh``, the
+    monitor can read a few percent off it (see the known limitations). With
+    symmetry planes it is the whole device's power, like a port
     launch. Exactly
     one of ``waist_um`` (1/e field radius) or ``mfd_um`` (1/e² intensity
     diameter) sizes the spot, each a number or an (h, v) pair. Angles are in

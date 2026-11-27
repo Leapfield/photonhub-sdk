@@ -37,6 +37,7 @@ import urllib.parse
 import urllib.request
 
 from ._env import without_credentials
+from ._folders import make_folders
 
 MAX_LICENSE = 16 * 1024
 _ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -81,6 +82,13 @@ _RENEWAL_INTERVAL_S = 900
 #: A Workbench sign-in lasts at most 30 days from sign-in (the service's cap
 #: for Workbench sessions); one more day covers the save made just before it.
 WORKBENCH_SESSION_CAP_S = 31 * 24 * 60 * 60
+#: How a solver that needs a license refuses a run it was handed none for.
+#: Its other refusals (an expired license, the clock, a signature, a
+#: deactivated computer) begin the same way and end differently.
+_NO_LICENSE_REFUSAL = "local license denied: local license is required"
+#: The variables a caller sets to hand the solver a license of its own choice;
+#: with either one set the SDK passes none of this computer's.
+_CALLER_LICENSE_ENV = ("PHOTONHUB_LOCAL_LICENSE_FILE", "PHOTONHUB_LOCAL_LICENSE_INSTALLATION_ID")
 _info_cache: dict = {}
 
 
@@ -106,7 +114,8 @@ def license_home() -> Path:
 
 def _directory() -> Path:
     root = license_home()
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # A missing ~/.photonhub is made with no group or other write as well.
+    make_folders(root, 0o700)
     return root
 
 
@@ -1078,6 +1087,36 @@ def prepare_for_run(solver: Path) -> None:
         _activate_signed_in(solver, service, token, renew=False)
     except _signin.SignInError as exc:  # an ended sign-in, or no connection
         raise LicenseError(str(exc)) from exc
+
+
+def next_step_after_refusal(reason) -> str | None:
+    """What to do after the solver refused a run with ``reason``, when the
+    SDK can name it; None otherwise.
+
+    A solver that needs a license and was handed none refuses a run with
+    ``local license denied: local license is required``. With no SDK sign-in
+    saved, signing in is the step that gets this computer one: the next run
+    then activates it (:func:`prepare_for_run`).
+
+    None for every other reason, the solver's other license refusals
+    included (an expired license, a clock or a signature it does not accept):
+    signing in may not be the remedy there, and the solver's own words are
+    the ones to act on. None also inside Workbench (which keeps the license
+    with its own sign-in), when the caller named the license through the
+    environment, and when a sign-in is saved. Never raises, because it is
+    asked while an error is being reported."""
+    if reason != _NO_LICENSE_REFUSAL:
+        return None
+    try:
+        if in_workbench() or any(name in os.environ for name in _CALLER_LICENSE_ENV):
+            return None
+        from . import _signin
+        if _signin.signed_in_service() is not None:
+            return None
+    except Exception:
+        return None
+    return ("The local solver needs a license, and you are not signed in on this computer. "
+            "Run `photonhub login` in a terminal, then run this again.")
 
 
 def service_url() -> str:

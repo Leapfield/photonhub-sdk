@@ -27,8 +27,10 @@ from ..data import RunResult, SimulationMismatchError
 from ..runners.batch import Job
 from ..runners.local import SolverRunError
 from . import cache
-from ._display import CloudWaitDisplay
+from ._defaults import explain_solver_refusal
+from ._display import CloudWaitDisplay, simulation_facts
 from ._ids import validate_job_id
+from ._names import check_job_name, resolve_job_name
 from ._spend_lock import require_spend_unlocked
 from .client import HttpClient
 from .config import CloudConfig, CloudError, get_config
@@ -503,18 +505,23 @@ def _cloud_run(sim, *, name=None, device=None, solver=None,
     sim.check_runnable()
     timeout = _poll_timeout(timeout)
     quote_id = _validate_quote_id(quote_id)
+    name = resolve_job_name(name, sim)
     cfg = cfg or get_config()
     http = HttpClient(cfg)
     device, solver, quote_id = _bind_quote(
         http, sim, device=device, solver=solver, quote_id=quote_id,
         max_usd=max_usd, preflight_wire=wire,
         defaults_resolved=defaults_resolved)
-    resp = http.submit_job(
-        wire, name=name, device=device, solver=solver, quote_id=quote_id)
+    show = progress is None and not quiet
+    # What the header says about the simulation, read before the paid
+    # submission: nothing after it may fail before the caller holds the job.
+    facts = simulation_facts(sim) if show else None
+    with explain_solver_refusal(solver):
+        resp = http.submit_job(
+            wire, name=name, device=device, solver=solver, quote_id=quote_id)
     job_id = _submitted_job_id(resp)
     _store_submission(cfg, job_id, sim, wire)
-    display = (CloudWaitDisplay(job_id, device=device)
-               if progress is None and not quiet else None)
+    display = CloudWaitDisplay(job_id, device=device, **facts) if show else None
     return _finish_cloud_job(
         http, cfg, job_id, progress=progress, timeout=timeout, simulation=sim,
         display=display)
@@ -531,16 +538,27 @@ def run(sim, *, max_usd: Optional[float] = DEFAULT_MAX_USD, name=None,
     transport, auth or result-transfer problems and for a refused quote.
 
     **Live status.** While it waits, this call draws a short status on
-    stderr, as a local run does: the job id once, then the job's state and
+    stderr, as a local run does. A header names the job and the simulation::
+
+        ph · cloud GPU job <job_id> submitted · sim 3fa2c1d04b7e · 400x400x200 (32.0 Mcells) · 12000 steps
+
+    (``cloud CPU job`` on a CPU). The simulation ID is
+    ``ph.spec_sha256(sim)[:12]``, the same this Simulation shows on a local
+    run; the grid and step count are the local estimate, which the quote
+    check holds the service's quote to. Then the status: the job's state and
     the time since submission (``queued 0:12``; ``running (starting the GPU
     machine, then solving) 1:47``, which covers renting and booting the
     machine as well as the solve), the solver's step progress when the
-    service forwards it, the download, and a closing line (``done in
-    2m51s``, or how the wait ended). In a terminal or a Jupyter notebook it
-    is one line redrawn in place; in a log or a pipe it is one line per change
-    of state plus at most one line every 30 s. ``quiet=True`` silences it,
-    and a ``progress`` callback, which receives each poll's progress payload,
-    replaces it.
+    service forwards it, with an ETA this client estimates from the step
+    rate once it has read two different step counts (``ETA ~1m20s``, or
+    ``ETA <=1m20s`` when auto-shutoff may end the run sooner), the download,
+    and a closing line (``done in 2m51s``, or how the wait ended). No line
+    names the GPU model or shows its memory or throughput. In a terminal or
+    a Jupyter notebook the status is one line redrawn in place under the
+    header; in a log or a pipe it is one line per change of state plus at
+    most one line every 30 s, each naming the job (``ph · cloud job <job_id>
+    · queued 0:12``). ``quiet=True`` silences it, and a ``progress``
+    callback, which receives each poll's progress payload, replaces it.
 
     **Spend-safe by default.** The job is quoted first and submitted bound to
     that quote only when it is within ``max_usd`` (default $5) and the
@@ -567,6 +585,16 @@ def run(sim, *, max_usd: Optional[float] = DEFAULT_MAX_USD, name=None,
     quote and the submission carry the same device and solver. The check
     covers the quoted grid only: the solver image that runs the job is
     versioned separately from the service that quotes it.
+
+    **Job name.** ``name`` labels the job in the account portal, whose
+    search finds a job by its exact name. Without it the job is named after
+    the notebook or script you run it from, by file name only and never its
+    folder (``ring_resonator.py``); where none can be found, after the
+    simulation (``12 x 4 x 2 um, 1.55 um``). Every run of one notebook or
+    script then shares one name, and the portal shows when each was
+    submitted. A name you pass is sent as given, so your file name is not
+    sent; it must be a non-empty string of at most 256 characters, and a bad
+    one is refused before any request.
 
     **Spend lock.** While the environment variable ``PHOTONHUB_SPEND_LOCK``
     is set, whatever its value, every call that starts a job (this one,
@@ -599,8 +627,16 @@ def run_quoted(sim, *, max_usd: float = DEFAULT_MAX_USD, name=None,
     ``device`` and ``solver`` default as in :func:`run`. The wait draws the
     same live status as :func:`run` on stderr; ``quiet=True`` silences it and
     a ``progress`` callback replaces it.
+
+    ``name`` labels the job in the account portal, which finds it by exact
+    name, as in :func:`run`: by default the notebook's or script's file name
+    (never its folder), else a summary of the simulation such as
+    ``12 x 4 x 2 um, 1.55 um``. A name you pass is sent as given, so no file
+    name is sent; it must be a non-empty string of at most 256 characters,
+    checked before the quote.
     """
     require_spend_unlocked("ph.cloud.run_quoted")
+    check_job_name(name)
     accepted, wire = _quoted(sim, device=device, solver=solver, max_usd=max_usd)
     return _cloud_run(
         sim, name=name, device=accepted.device, solver=accepted.solver,
@@ -634,7 +670,15 @@ def submit(sim, *, max_usd: Optional[float] = DEFAULT_MAX_USD, name=None,
     Like local ``ph.submit``, a submitted job draws no live status: its
     polling runs in the background, where a status line would land in
     whatever cell or output is current. Pass ``progress`` to follow it, or
-    use :func:`run` to block with the status shown."""
+    use :func:`run` to block with the status shown.
+
+    ``name`` labels the job in the account portal, which finds it by exact
+    name; ``job.name`` holds the name sent. Without it the job is named as
+    in :func:`run`: after the notebook or script you run it from, by file
+    name only and never its folder, else after the simulation
+    (``12 x 4 x 2 um, 1.55 um``). A name you pass is sent as given, so no
+    file name is sent; it must be a non-empty string of at most 256
+    characters, checked before any request."""
     require_spend_unlocked("ph.cloud.submit")
     device = _validate_web_device(device)
     wire = (_preflighted_wire if _preflighted_wire is not None else
@@ -642,6 +686,7 @@ def submit(sim, *, max_usd: Optional[float] = DEFAULT_MAX_USD, name=None,
     sim.check_runnable()
     timeout = _poll_timeout(wait_timeout_s)
     quote_id = _validate_quote_id(quote_id)
+    name = resolve_job_name(name, sim)
     cfg = get_config()
     http = HttpClient(cfg)
     device, solver, quote_id = _bind_quote(
@@ -651,8 +696,9 @@ def submit(sim, *, max_usd: Optional[float] = DEFAULT_MAX_USD, name=None,
     # Submit before returning so the handle owns the real service id. Transport
     # and authentication failures therefore surface synchronously, before a
     # background thread can hide them.
-    resp = http.submit_job(
-        wire, name=name, device=device, solver=solver, quote_id=quote_id)
+    with explain_solver_refusal(solver):
+        resp = http.submit_job(
+            wire, name=name, device=device, solver=solver, quote_id=quote_id)
     job_id = _submitted_job_id(resp)
     _store_submission(cfg, job_id, sim, wire)
     stop = threading.Event()
@@ -671,8 +717,16 @@ def submit_quoted(sim, *, max_usd: float = DEFAULT_MAX_USD, name=None,
                   wait_timeout_s: Optional[float] = None) -> Job:
     """Async form of :func:`run_quoted`, returning the accepted service id.
     Like :func:`submit`, it draws no live status; pass ``progress`` to follow
-    the job."""
+    the job.
+
+    ``name`` labels the job in the account portal, which finds it by exact
+    name, as in :func:`submit`: by default the notebook's or script's file
+    name (never its folder), else a summary of the simulation such as
+    ``12 x 4 x 2 um, 1.55 um``. A name you pass is sent as given, so no file
+    name is sent; it must be a non-empty string of at most 256 characters,
+    checked before the quote."""
     require_spend_unlocked("ph.cloud.submit_quoted")
+    check_job_name(name)
     accepted, wire = _quoted(sim, device=device, solver=solver, max_usd=max_usd)
     return submit(
         sim, name=name, device=accepted.device, solver=accepted.solver,
@@ -695,7 +749,9 @@ def resume(job_id: str, *, simulation=None, progress: ProgressCb = None,
 
     Resuming is how a blocking wait continues (``ph.cloud.resume(job_id)
     .result()``), so while ``result()`` waits the handle draws the same live
-    status on stderr as :func:`run`, with the time counted from the resume.
+    status on stderr as :func:`run`, with the time counted from the resume;
+    its header says ``resumed`` and names the simulation only when
+    ``simulation=`` is passed.
     When ``result()`` gives up (its ``timeout``, or an interrupt) it prints
     a closing line and draws nothing more until ``result()`` is called
     again; a job that ended meanwhile says how at that call. A result loaded
@@ -738,7 +794,8 @@ def resume(job_id: str, *, simulation=None, progress: ProgressCb = None,
     # Detached until result() waits: the poll runs on the handle's thread,
     # and a status drawn while nobody waits would land in whatever the
     # caller prints next (another notebook cell, a log).
-    display = (CloudWaitDisplay(job_id, verb="resumed", attached=False)
+    display = (CloudWaitDisplay(job_id, verb="resumed", attached=False,
+                                **simulation_facts(simulation))
                if progress is None and not quiet else None)
     return _WaitDrawnJob(
         lambda: _finish_cloud_job(

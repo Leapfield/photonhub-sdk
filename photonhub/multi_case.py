@@ -579,7 +579,12 @@ def optimize_multi_case(
     :class:`MultiCaseGradientResult`. Each case's no-solve Jacobian checks
     run on its first solved evaluation unless ``check_jacobian`` is False.
     A ``"softmin"`` reduction while minimizing, or ``"softmax"`` while
-    maximizing, warns: the best case would drive the design.
+    maximizing, warns: the best case would drive the design. Cases are
+    solved in turn, so a rendering that raises stops the run at its case,
+    after the cases before it were solved (a ``checkpoint`` keeps those). A
+    :class:`~photonhub.inverse_design.PolygonProfile` corner at
+    ``bias_um=-dy`` raises once the bias closes a feature: keep every
+    feature at least ``2 |dy|`` wide through the optimizer's ``bounds``.
 
     ``checkpoint`` names a file that makes the run survive a crash. Every
     case evaluation is appended to it as soon as it finishes (flushed to

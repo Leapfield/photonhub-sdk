@@ -20,8 +20,14 @@ before public disclosure. There is no bug-bounty programme during the beta.
 
 ## Scope notes
 
-- The SDK never contacts the network unless you call `photonhub.cloud`; the
-  desktop application contacts only the beta identity service and, for
+- The SDK contacts the network only in three cases: when you use the cloud
+  service, through `photonhub.cloud` or a study that runs on it; when you
+  run `photonhub login`, `logout`, `whoami`, `license`, `install`,
+  `upgrade` or `install-solver --url`; and when you start a local run.
+- A local run can contact the PhotonHub service to refresh the saved sign-in
+  and to activate or renew the solver license. That contact carries no
+  simulation inputs or results.
+- The desktop application contacts only the beta identity service and, for
   cloud-entitled accounts, the cloud API.
 - The desktop application contains no automatic updater; install only signed
   builds whose SHA-256 matches the value published with your invitation.

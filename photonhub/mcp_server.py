@@ -25,7 +25,15 @@ mcp = FastMCP("photonhub", instructions=(
     "Call capabilities first. "
     "Call validate_spec before run_simulation. "
     "Read result_summary before quoting a number. "
-    "No tool spends money or calls the network."
+    # A local run's only use of the network is local_license.prepare_for_run,
+    # for a solver that needs a license: the activation or renewal, and the
+    # sign-in refresh of _signin.prepare_local_run. The two sentences are the
+    # ones the guide and the packaged skill carry; move them together.
+    "No tool spends money. "
+    "A local run can contact the PhotonHub service to refresh the saved "
+    "sign-in and to activate or renew the solver license. "
+    "That contact carries no simulation inputs or results. "
+    "No other tool calls the network."
 ))
 _state: dict = {"data": None}
 
@@ -91,7 +99,9 @@ def get_spectrum(monitor: str) -> dict:
 def run_simulation(spec: str, output_dir: str, device: str = "cpu") -> dict:
     """Run an FDTD simulation locally and load its result. ``spec`` is a Simulation
     wire-JSON string or a path to a .json file; ``device`` is 'cpu' (default) or
-    'gpu'. Returns the result directory, monitors, and run stats."""
+    'gpu'. Returns the result directory, monitors, and run stats. The solver
+    runs on this machine. A local run can contact the PhotonHub service to
+    refresh the saved sign-in and to activate or renew the solver license."""
     from . import Simulation, run_local
 
     try:

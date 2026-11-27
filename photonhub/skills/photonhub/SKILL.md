@@ -61,7 +61,10 @@ starts `phsolver --capabilities` when the spec needs it, then `phsolver validate
 a local solver run and may query `--capabilities` as part of the run.
 
 Never start a cloud run or spend money without the user's explicit approval.
-No MCP tool submits a cloud job, uploads a file, or calls the network.
+No MCP tool submits a cloud job or uploads a file.
+A local run can contact the PhotonHub service to refresh the saved sign-in
+and to activate or renew the solver license. That contact carries no
+simulation inputs or results. No other tool calls the network.
 Cloud GPU runs are available through the Python SDK's `ph.cloud` after the
 user approves a quote.
 

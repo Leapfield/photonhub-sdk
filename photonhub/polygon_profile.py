@@ -12,6 +12,7 @@ radius-of-curvature penalty for such vertex chains.
 
 from __future__ import annotations
 
+import heapq
 import warnings
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Optional, Tuple
@@ -44,6 +45,15 @@ _MITER_REVERSAL = 1e-6
 # than 60 degrees) warns where the bias grows the corner's material: a
 # fabricated corner rounds instead.
 _MITER_WARN_RATIO = 2.0
+# A biased edge whose length along its own direction falls below minus this
+# fraction of its unbiased length has been closed by the offset (its two ends
+# carried past each other); a closure within this rounding of zero length is
+# still the offset, an edge shrunk to a point.
+_EDGE_CLOSURE = 1e-9
+# Two edges whose unit normals have a cross product below this are parallel:
+# where an offset makes them neighbours, they either face each other across
+# a part of no width left, or lie on one line.
+_PARALLEL = 1e-9
 
 
 def _crossing_edges(points: np.ndarray) -> np.ndarray:
@@ -415,7 +425,28 @@ class PolygonProfile:
     bias. A biased render raises when an edge has zero length (a mirrored
     chain ending on its axis meets its image there, and the offset is not
     continuous at such a point) or the polygon turns back on itself at a
-    vertex (the miter is unbounded). The miter moves a vertex
+    vertex (the miter is unbounded). Once an inward bias closes an edge,
+    carrying its two ends past each other, the render also follows the
+    offset past each closed edge, as a straight skeleton does, and raises,
+    whatever ``check_simple``, when nothing is left, when two facing edges
+    meet (the part between them is narrower than twice the bias) or when
+    the offset splits: there the miter would draw what the bias removed
+    again, reversed (a 0.6 x 0.1 um rectangle at ``bias_um=-0.06`` would
+    render as a 0.48 x 0.02 um strip). Where the polygon survives its closed
+    edges, the render is the miter, as in 0.1.8. So when an inward bias
+    closes one short edge that runs from a corner into a notch, and the
+    polygon survives, the outline is not exact near that edge: it keeps
+    material the true offset does not have, growing with the square of the
+    extra bias (the miter draws that edge reversed). Such an edge, of length
+    ``L`` from a corner of angle ``a`` into a notch of interior angle ``b``,
+    closes at ``|bias_um| = L / (cot(a/2) + cot(b/2))``. A later release
+    draws the exact outline. A closed edge between two convex corners (a
+    chamfer) makes the miter overlap itself instead, which the simplicity
+    test refuses. With no edge
+    closed, an offset that overlaps itself where the polygon at ``p`` does
+    not (a neck that closes, a gap an outward bias fills) is refused only by
+    the simplicity test, which says so; ``check_simple=False`` skips it, and
+    the render can then be wrong. The miter moves a vertex
     ``|bias_um| / sin(theta / 2)`` for a corner of ``theta``, far beyond the
     bias at a sharp corner (0.29 um for a 10 nm bias at a 4-degree tip).
     That is the exact offset where the bias shrinks the corner's material (a
@@ -662,6 +693,7 @@ class PolygonProfile:
                 f"the polygon turns back on itself at {self._vertex_name(k)}, so its "
                 "bias offset (a miter) is unbounded there")
         m = (n_in + normal) / den[:, None]
+        self._refuse_collapse(frac, pitch, s, normal, u, length, m)
         u_in = np.roll(u, 1, axis=0)
         convex = s * (u_in[:, 0] * u[:, 1] - u_in[:, 1] * u[:, 0]) > 0
         self._warn_sharp_miter(np.hypot(m[:, 0], m[:, 1]), convex == (self.bias_um > 0))
@@ -722,6 +754,154 @@ class PolygonProfile:
         index = np.arange(self.region.n_params).reshape(self.region.shape)
         return np.transpose(index, (a, b, c))
 
+    def _refuse_collapse(self, frac: np.ndarray, pitch: np.ndarray, orientation: float,
+                         normal: np.ndarray, u: np.ndarray, length: np.ndarray,
+                         m: np.ndarray) -> None:
+        """Raise when an inward bias closes the polygon, or a part of it.
+
+        The miter is the inward offset until the offset closes an edge,
+        carrying its two ends past each other; past that the miter draws the
+        edge reversed. The offset itself then drops the edge and continues
+        with its two neighbours joined where their offset lines meet (an
+        edge event of a straight skeleton). This follows the offset's events
+        in order of distance, up to ``|bias_um|``. The polygon collapses when
+        fewer than three edges remain, or when two neighbours that face each
+        other (antiparallel normals) meet, so the part between them has no
+        width left; a neck closes when a notch's vertex reaches another edge
+        (a split event), the polygon there being narrower than twice the
+        offset; a split found this way may come before the first edge
+        closes. Each raises. Otherwise the polygon survives the closed edges
+        (a short edge from a corner into a notch, say) and the render
+        stays the 0.1.8 miter, which is not exact near a closed edge: it draws
+        that edge reversed, where the offset followed here has none. With no
+        edge closed this returns at once: a neck that closes first makes the
+        miter overlap itself, which only the simplicity test refuses
+        (``check_simple=False`` skips it). ``orientation`` is +1 for a counterclockwise
+        polygon; ``normal``, ``u`` and ``length`` are each edge's outward
+        normal, direction and length in microns, ``m`` each vertex's offset
+        per micron of bias."""
+        bias = self.bias_um
+        if bias >= 0:
+            return
+        n = length.size
+        nxt = np.roll(np.arange(n), -1)
+        along = length + bias * np.sum((m[nxt] - m) * u, axis=1)
+        if not np.any(along < -_EDGE_CLOSURE * length):
+            return                      # no edge closes: the miter is the offset
+        # Offset distance t >= 0 inward: the line of edge k is n_k . x = c_k - t
+        # and a vertex between edges p and q sits at start - t * velocity.
+        vert = ((self._anchor - self._anchor[0]).astype(float) + frac) * pitch
+        const = np.sum(normal * vert, axis=1)
+        start, velocity = vert.copy(), m.copy()
+        prev_of, next_of = list(np.roll(np.arange(n), 1)), list(nxt)
+        alive, version, corner = [True] * n, [0] * n, [0] * n
+        heap: list = []                 # (offset, kind, ...): edge events 0, splits 1
+        end = -bias
+
+        def schedule(e: int, now: float) -> None:
+            f = next_of[e]
+            a = float((start[f] - start[e]) @ u[e])
+            slope = -float((velocity[f] - velocity[e]) @ u[e])
+            version[e] += 1
+            if slope < 0:
+                heapq.heappush(heap, (max(now, -a / slope), 0, e, version[e]))
+
+        def watch(q: np.ndarray, now: float) -> None:
+            """Queue where each notch vertex (the start of edge ``q``) meets
+            another edge's offset line, before ``end``."""
+            p = np.asarray(prev_of)[q]
+            notch = orientation * (u[p, 0] * u[q, 1] - u[p, 1] * u[q, 0]) < 0
+            q, p = q[notch], p[notch]
+            if not q.size:
+                return
+            gap = start[q] @ normal.T - const[None, :]
+            rate = velocity[q] @ normal.T - 1.0
+            with np.errstate(divide="ignore", invalid="ignore"):
+                t_hit = np.where(rate < 0, gap / rate, np.inf)
+            live = np.asarray(alive)[None, :] & (np.arange(n)[None, :] != q[:, None]) \
+                & (np.arange(n)[None, :] != p[:, None]) & (t_hit > now) & (t_hit < end)
+            for i, f in zip(*np.nonzero(live)):
+                heapq.heappush(heap, (float(t_hit[i, f]), 1, int(q[i]), int(f), corner[q[i]]))
+
+        def splits(t: float, q: int, f: int) -> bool:
+            """Whether the notch at the start of ``q`` lies inside edge ``f``
+            at offset ``t``, so the polygon splits there."""
+            g = next_of[f]
+            a, b = start[f] - t * velocity[f], start[g] - t * velocity[g]
+            span = float((b - a) @ u[f])
+            where = float((start[q] - t * velocity[q] - a) @ u[f])
+            return span > 0 and _EDGE_CLOSURE * span < where < (1 - _EDGE_CLOSURE) * span
+
+        for e in range(n):
+            schedule(e, 0.0)
+        watch(np.arange(n), 0.0)
+        count = n
+        while heap:
+            t, kind, e, *rest = heapq.heappop(heap)
+            if t >= end:
+                return                  # every later event lies past the bias
+            if kind == 1:
+                f, ver = rest
+                if (alive[e] and alive[f] and ver == corner[e] and f not in (prev_of[e], e)
+                        and splits(t, e, f)):
+                    self._raise_collapse("neck", f, e)
+                continue
+            if not alive[e] or rest[0] != version[e]:
+                continue
+            alive[e] = False
+            count -= 1
+            p, q = prev_of[e], next_of[e]
+            while True:
+                if count < 3:
+                    self._raise_collapse("whole")
+                det = normal[p, 0] * normal[q, 1] - normal[p, 1] * normal[q, 0]
+                if abs(det) > _PARALLEL:
+                    break
+                if normal[p] @ normal[q] < 0:
+                    self._raise_collapse("facing", p, q)
+                alive[q] = False        # the same line: q continues edge p
+                count -= 1
+                q = next_of[q]
+            next_of[p], prev_of[q] = q, p
+            # Where the offset lines of p and q meet: M x = (c_p - t, c_q - t).
+            inverse = np.array([[normal[q, 1], -normal[p, 1]],
+                                [-normal[q, 0], normal[p, 0]]]) / det
+            start[q] = inverse @ np.array([const[p], const[q]])
+            velocity[q] = inverse @ np.ones(2)
+            corner[q] += 1
+            schedule(p, t)
+            schedule(q, t)
+            watch(np.array([q]), t)
+
+    def _raise_collapse(self, kind: str, a: int = 0, b: int = 0) -> None:
+        """The refusal of :meth:`_refuse_collapse`: ``kind`` is ``"whole"``,
+        ``"facing"`` (edges ``a`` and ``b`` met) or ``"neck"`` (the notch
+        starting edge ``b`` reached edge ``a``)."""
+        n = self.num_vertices
+        twice = f"twice the bias ({2 * abs(self.bias_um):.6g} um)"
+
+        def edge(k: int) -> str:
+            return f"its edge from {self._vertex_name(k)} to {self._vertex_name((k + 1) % n)}"
+
+        if kind == "whole":
+            what = (f"closes the whole polygon: it is narrower than {twice} everywhere, so "
+                    "nothing survives the inward offset, and the miter offset would draw it "
+                    "again, reversed")
+            fix = "a wider polygon"
+        elif kind == "facing":
+            what = (f"closes the polygon between {edge(a)} and {edge(b)}: they are closer "
+                    f"than {twice}, so the part between them does not survive the inward "
+                    "offset, and the miter offset would draw it again, reversed")
+            fix = "a polygon wider there"
+        else:
+            what = (f"splits the polygon: the offset corner at the start of {edge(b)} "
+                    f"reaches {edge(a)}, where the polygon is narrower than {twice} or the "
+                    "corner is a sharp notch, and the miter offset cannot draw a polygon "
+                    "that splits")
+            fix = "a polygon wider there"
+        raise ValueError(f"bias_um={self.bias_um:g} {what}. This render is refused; use a "
+                         f"smaller |bias_um| or {fix}")
+
     def _warn_sharp_miter(self, ratio: np.ndarray, grows: np.ndarray) -> None:
         """Warn once per profile when the bias moves a vertex more than
         ``_MITER_WARN_RATIO`` times the bias at a corner whose material it
@@ -746,25 +926,39 @@ class PolygonProfile:
         return f"vertex {m}" if m < n_chain else \
             f"the mirror image of vertex {2 * n_chain - 1 - m}"
 
-    def _require_simple(self, frac: np.ndarray) -> None:
-        """Raise, naming the first pair, if two non-adjacent edges meet."""
+    def _require_simple(self, frac: np.ndarray, params: np.ndarray) -> None:
+        """Raise, naming the first pair, if two non-adjacent edges of the
+        rendered polygon ``frac`` meet; with a bias, say so when the polygon
+        at ``params`` is simple and only its offset overlaps itself."""
         pairs = _crossing_edges(self._anchor + frac)
         if pairs.size:
             a0, a1, b0, b1 = (self._vertex_name(int(m)) for m in pairs[0])
             more = f" ({pairs.shape[0]} such pairs)" if pairs.shape[0] > 1 else ""
+            meet = (f"its edge from {a0} to {a1} touches or crosses its edge from {b0} "
+                    f"to {b1}{more}")
+            if self.bias_um and not _crossing_edges(self._anchor + self._frac(params)).size:
+                part = "part of the polygon" if self.bias_um < 0 else "gap or notch"
+                raise ValueError(
+                    f"the polygon is simple at p, but its offset by bias_um={self.bias_um:g} "
+                    f"overlaps itself: {meet}. There the offset closes a {part} narrower "
+                    f"than twice the bias ({2 * abs(self.bias_um):.6g} um) or an edge too "
+                    "short for the bias, or a sharp corner's miter reaches across the "
+                    "polygon, and the miter offset cannot draw these; use a smaller "
+                    "|bias_um| or change the polygon there")
             raise ValueError(
-                f"the polygon overlaps itself at p: its edge from {a0} to {a1} touches "
-                f"or crosses its edge from {b0} to {b1}{more}; pass check_simple=False "
+                f"the polygon overlaps itself at p: {meet}; pass check_simple=False "
                 "only for a polygon known to stay simple")
 
     def planar_density(self, p, *, check_simple: bool = True) -> np.ndarray:
         """Covered fraction of each pixel in the plane, shape ``(n_a, n_b)``.
         Raises if two non-adjacent edges touch or cross (skipped with
-        ``check_simple=False``) or a pixel's fraction leaves ``[0, 1]``."""
+        ``check_simple=False``), a pixel's fraction leaves ``[0, 1]``, or
+        ``bias_um`` closes a feature (see the class description)."""
         n_a, n_b, _ = self._shape()
-        frac, _ = self._rendered_frac(self._params(p))
+        params = self._params(p)
+        frac, _ = self._rendered_frac(params)
         if check_simple:
-            self._require_simple(frac)
+            self._require_simple(frac, params)
         rho = _render_planar(self._anchor, frac, n_a, n_b)
         if np.any(rho < -_AREA_ROUNDING) or np.any(rho > 1 + _AREA_ROUNDING):
             raise ValueError("the polygon overlaps itself at p: its rendered area leaves [0, 1]")
@@ -780,11 +974,13 @@ class PolygonProfile:
         """Exact ``d density / d p``, a ``scipy.sparse`` CSR matrix of shape
         ``(region.n_params, num_params)`` in flat ``density(...).ravel()``
         order, per micron of displacement. Raises if two non-adjacent edges
-        touch or cross, unless ``check_simple=False``."""
+        touch or cross, unless ``check_simple=False``, or ``bias_um`` closes
+        a feature (see the class description)."""
         n_a, n_b, n_c = self._shape()
-        frac, offset = self._rendered_frac(self._params(p), derivative=True)
+        params = self._params(p)
+        frac, offset = self._rendered_frac(params, derivative=True)
         if check_simple:
-            self._require_simple(frac)
+            self._require_simple(frac, params)
         g = _boundary_matrix(self._anchor, frac, n_a, n_b)
         chain = self._map if offset is None else offset @ self._map
         return self._expand_rows((g @ chain).tocoo(), n_b, n_c)

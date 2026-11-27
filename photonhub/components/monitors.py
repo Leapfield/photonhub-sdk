@@ -435,17 +435,20 @@ class PowerMonitor(FrozenModel):
     unit-amplitude drive), and the reader multiplies ``A0^2`` back in (the
     array's ``norm_amplitude`` attr; its ``normalization`` attr says so). A
     unit dipole therefore reads its Hertzian power, and a beam or mode
-    launched with ``power_watts=1`` reads 1 W on a full plane below it.
+    launched with ``power_watts=1`` reads 1 W on a full plane below it on a
+    uniform mesh; on a graded mesh, including ``auto_mesh``, it can read a
+    few percent off (see the known limitations).
     Only a result whose simulation is unknown (an output directory or HDF5
     bundle without its ``sim.json``) keeps the engine's unit-amplitude
     values. Ratios such as R and T (divide by an empty reference run) are
     amplitude-free either way. The plane average of the staggered H
     components makes this exactly the flux the solver conserves from plane to
-    plane on any mesh: the power a port's modal readout reports, and the one
-    a port or beam launch built cell by cell (the default) normalizes
-    ``power_watts`` to; a paraxial beam and an auxiliary-line
-    mode source keep the continuum normalization and read ``cos(k*dl/2)`` of
-    it. A
+    plane on any mesh. On a uniform mesh that is also the power a port's
+    modal readout reports, and the one a port or beam launch built cell by
+    cell (the default) normalizes ``power_watts`` to; on a graded mesh it can
+    differ from both by a few percent (see the known limitations). A
+    paraxial beam and an auxiliary-line mode source keep the continuum
+    normalization and read ``cos(k*dl/2)`` of their ``power_watts``. A
     plane wave of field amplitude ``E0`` in an empty domain carries
     ``cos(k*dl/2)`` of the continuum value ``E0^2*A/(2*eta0)`` (-0.5 % at 31
     cells per wavelength, -2 % at 15), which cancels in ratios. At its pulse

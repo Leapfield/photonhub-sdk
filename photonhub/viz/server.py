@@ -44,6 +44,7 @@ except ImportError:
 
 from . import checks, figures, service
 from ..cloud import config as cloud_config
+from ..cloud._names import FALLBACK_JOB_NAME, clean_job_name, simulation_summary
 from .ledger import LedgerError, LedgerNotFound, RunLedger
 from .notebook import NotebookKernel, WorkbenchHooks
 
@@ -59,6 +60,48 @@ _DESKTOP_HEALTH_PROOF_PATH = "/api/health/proof"
 _DESKTOP_HEALTH_PROOF_PURPOSE = b"photonhub-sidecar-ownership-v1\0"
 _DESKTOP_PAID_SUBMIT_PROOF_HEADER = "x-photonhub-paid-submit-proof"
 _DESKTOP_PAID_SUBMIT_PROOF_PURPOSE = b"photonhub-paid-submit-v1\0"
+# A Workbench cloud job is named "<base> · <8 hex>", such as
+# "ring.sim.json · 3f9a1c0b". The id keeps every name unique: when a submit's
+# response is lost, the resume route attaches only to the sole cloud-history
+# job of exactly that name, so a bare design name would block that recovery
+# the second time a design runs.
+_WORKBENCH_CLOUD_NAME_MAX = 128
+_WORKBENCH_CLOUD_NAME_SEPARATOR = " · "
+_WORKBENCH_CLOUD_NAME_ID_HEX = 8
+# The longest base a user can give, 117. The Run dialog's Job name box
+# (desktop/ui DesignView.tsx, CLOUD_JOB_NAME_MAX) and the native paid-submit
+# gate (desktop/electron paidSubmitGate.ts, MAX_JOB_NAME_CHARS) use the same.
+_WORKBENCH_CLOUD_NAME_BASE_MAX = (
+    _WORKBENCH_CLOUD_NAME_MAX - len(_WORKBENCH_CLOUD_NAME_SEPARATOR)
+    - _WORKBENCH_CLOUD_NAME_ID_HEX)
+
+
+def _workbench_cloud_job_name(requested: object, sim) -> str:
+    """The name a Workbench cloud submit sends: ``requested`` cleaned to one
+    line (:func:`clean_job_name`), or the simulation's size and wavelength
+    (:func:`simulation_summary`) when it is absent or blank, then a separator
+    and 8 random hex digits. At most :data:`_WORKBENCH_CLOUD_NAME_MAX`
+    characters.
+
+    Raises :class:`ValueError` for a name that is not a string, or whose
+    cleaned text is longer than :data:`_WORKBENCH_CLOUD_NAME_BASE_MAX`; a
+    user's name is refused rather than cut, so the job is named as typed.
+    """
+    if requested is not None and not isinstance(requested, str):
+        raise ValueError("the cloud job name must be text")
+    base = clean_job_name(requested) if requested is not None else ""
+    if len(base) > _WORKBENCH_CLOUD_NAME_BASE_MAX:
+        raise ValueError(
+            "the cloud job name is too long; use at most "
+            f"{_WORKBENCH_CLOUD_NAME_BASE_MAX} characters")
+    if not base:
+        try:
+            base = simulation_summary(sim)
+        except Exception:  # noqa: BLE001 - a default name must never stop a submit
+            base = ""
+        base = base[:_WORKBENCH_CLOUD_NAME_BASE_MAX].rstrip() or FALLBACK_JOB_NAME
+    unique = uuid.uuid4().hex[:_WORKBENCH_CLOUD_NAME_ID_HEX]
+    return f"{base}{_WORKBENCH_CLOUD_NAME_SEPARATOR}{unique}"
 
 
 class _DesktopCapabilityMiddleware:
@@ -1619,8 +1662,9 @@ def create_app(result_dir: Optional[str | Path] = None,
             raise HTTPException(424, str(exc))
         if solver is None:
             raise HTTPException(
-                424, "phsolver binary not found. Set PHOTONHUB_SOLVER to an "
-                "installed solver, record one with `photonhub install-solver` or "
+                424, "phsolver binary not found. Sign in with `photonhub login`, "
+                "then run `photonhub install`. For a solver you already have, set "
+                "PHOTONHUB_SOLVER to it, record it with `photonhub install-solver` or "
                 "`photonhub link-solver <path>`, or put phsolver on PATH. The "
                 "headless solver archive ships for macOS 14 or later on Apple "
                 "Silicon and Linux x86-64, by invitation. Request an invitation "
@@ -2777,13 +2821,13 @@ def create_app(result_dir: Optional[str | Path] = None,
         token = payload.get("preflight_token")
         if not isinstance(token, str) or not token:
             raise HTTPException(400, "preflight_token is required")
-        requested_name = payload.get("name")
-        if requested_name is None:
-            requested_name = f"workbench-{uuid.uuid4().hex[:12]}"
-        if (not isinstance(requested_name, str) or not requested_name.strip()
-                or len(requested_name) > 128):
-            raise HTTPException(400, "cloud job name must be 1 to 128 characters")
-        requested_name = requested_name.strip()
+        # The full composed name is the job's identity from here on: it is
+        # persisted before the paid POST, sent to the service, and matched
+        # exactly against cloud history if the POST's outcome is lost.
+        try:
+            requested_name = _workbench_cloud_job_name(payload.get("name"), sim)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
 
         with job_lock:
             local_current = state.get("job")

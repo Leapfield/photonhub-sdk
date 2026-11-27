@@ -27,6 +27,9 @@ from .._env import env, without_credentials
 from .._compat import caller_stacklevel
 
 _STDERR_TAIL_CHARS = 4000
+# How long a solver asked to stop (Stop, cancel_event, or a caller that raised
+# while reading its events) gets to exit before its process tree is killed.
+_STOP_GRACE_S = 2.0
 
 EventCb = Optional[Callable[[dict], None]]
 
@@ -249,18 +252,25 @@ def _process_group_popen_kwargs() -> dict:
 
 
 class SolverRunError(RuntimeError):
-    """phsolver could not be found, failed, or reported an error event."""
+    """phsolver could not be found, failed, or reported an error event.
+
+    ``next_step`` is what to do about it, when the SDK can name that: it is
+    part of the message, on a line of its own after the solver's, and None
+    otherwise."""
 
     def __init__(self, message: str, *, returncode: Optional[int] = None,
-                 stderr_tail: Optional[str] = None):
+                 stderr_tail: Optional[str] = None, next_step: Optional[str] = None):
         text = message
         if returncode is not None:
             text += f" (exit code {returncode})"
+        if next_step:
+            text += "\n" + next_step
         if stderr_tail:
             text += "\n--- stderr (tail) ---\n" + stderr_tail
         super().__init__(text)
         self.returncode = returncode
         self.stderr_tail = stderr_tail
+        self.next_step = next_step
 
 
 def device_args(device: Union[str, None]) -> list:
@@ -553,8 +563,14 @@ def run_phsolver(cmd: list, *, on_event: EventCb = None,
     caller is responsible for interpreting the outputs the solver wrote (the
     "solver lies" guard: a clean exit with unreadable outputs is still a
     failure).
+
+    When ``on_event`` raises, or the call is interrupted (Ctrl-C), the solver
+    is stopped, asked first and killed after a short grace, and reaped; the
+    exception then reaches the caller unchanged. A second Ctrl-C during that
+    grace still kills the solver, and raises its own KeyboardInterrupt, with
+    the first exception as its ``__context__``.
     """
-    from ..local_license import LicenseError, prepare_for_run
+    from ..local_license import LicenseError, next_step_after_refusal, prepare_for_run
     if cmd and len(cmd) > 1 and cmd[1] == "run":
         try:
             # Signed in with no usable license for this solver version: activate
@@ -571,6 +587,24 @@ def run_phsolver(cmd: list, *, on_event: EventCb = None,
 
     def stop_process(*, force: bool = False) -> None:
         process_tree.stop(force=force)
+
+    def stop_now() -> None:
+        """Stop the solver's process tree and reap it: the polite request
+        first, then, after ``_STOP_GRACE_S``, a forced stop, which runs even
+        when a second Ctrl-C ends the wait. Best effort: a failure to signal
+        never replaces the exception that asked for the stop."""
+        try:
+            try:
+                stop_process()
+                proc.wait(timeout=_STOP_GRACE_S)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        finally:
+            try:
+                stop_process(force=True)
+                proc.wait(timeout=_STOP_GRACE_S)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
 
     # Drain stderr off-thread so a large stderr can't deadlock the stdout loop.
     stderr_chunks: list = []
@@ -607,7 +641,7 @@ def run_phsolver(cmd: list, *, on_event: EventCb = None,
                     def _kill_if_needed():
                         stop_process(force=True)
 
-                    timer = threading.Timer(2.0, _kill_if_needed)
+                    timer = threading.Timer(_STOP_GRACE_S, _kill_if_needed)
                     timer.daemon = True
                     timer.start()
                 return
@@ -637,6 +671,13 @@ def run_phsolver(cmd: list, *, on_event: EventCb = None,
             elif kind == "done":
                 done_event = event
         returncode = proc.wait()
+    except BaseException:
+        # on_event raised (a progress callback, a renderer), Ctrl-C arrived, or
+        # the stream could not be read. Nothing reads the solver's output any
+        # more, and closing its stderr below waits until the solver exits, so
+        # stop it first; the exception then reaches the caller unchanged.
+        stop_now()
+        raise
     finally:
         process_done.set()
         if watchdog is not None:
@@ -660,9 +701,13 @@ def run_phsolver(cmd: list, *, on_event: EventCb = None,
     if cancelled.is_set() or (cancel_event is not None and cancel_event.is_set()):
         raise SolverRunError("phsolver run cancelled", stderr_tail=stderr_tail)
     if error_event is not None:
+        reason = error_event.get("reason", error_event)
+        # Refused for a missing license with no sign-in saved, the error also
+        # names the way out; the solver's own words stay first and unchanged.
         raise SolverRunError(
-            f"solver reported an error: {error_event.get('reason', error_event)}",
-            returncode=returncode, stderr_tail=stderr_tail)
+            f"solver reported an error: {reason}",
+            returncode=returncode, stderr_tail=stderr_tail,
+            next_step=next_step_after_refusal(reason))
     if returncode != 0:
         raise SolverRunError("phsolver exited with an error",
                              returncode=returncode, stderr_tail=stderr_tail)

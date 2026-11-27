@@ -32,12 +32,43 @@ directly an overlap or mode-monitor reference; :func:`import_source`
 conjugates it for the source plane, which stamps ``e^{+i w t}``
 phasors.
 
+All four arrays are the field's own components along the two in-plane axes,
+the same on every cut: on a y-normal cut ``e_h``, ``e_v``, ``h_h``, ``h_v``
+are ``Ex``, ``Ez``, ``Hx``, ``Hz``, as a monitor on that plane records them.
+They describe the wave travelling toward ``+axis``. ``direction`` is applied
+by the source plane, which for ``"-"`` reverses its electric currents and
+keeps its magnetic ones: it launches the mirror image of that wave toward
+``-axis`` with ``E`` and ``H`` of the opposite sign, a shift of half a cycle
+that leaves the power as it is. To launch a wave that already travels toward
+``-axis``, pass its ``E`` with the sign reversed, its own ``H`` and
+``direction="-"``: the pair is then minus its mirror image toward ``+axis``,
+and the launch is the wave itself, in phase. Its own ``E`` with its ``H``
+reversed gives the same power half a cycle shifted, which matters only for
+phases, such as a launch coherent with another source or an S-parameter
+phase, and is unchanged from 0.1.8 (where a y-normal plane gave it from the
+wave's own ``E`` and ``H``). Passed with its own
+``E`` and ``H``, such a pair warns: ``"-"`` would send it toward ``+axis``,
+and ``"+"`` toward ``-axis`` with too much power and part of it the other
+way.
+
 ``H`` is optional: when only ``e_h``/``e_v`` are given, the paired magnetic
-field is filled in the forward quasi-plane-wave limit
-``(h_h, h_v) = (n / eta0) (-e_v, +e_h)``, exact for a normal-incidence plane
-wave, the scalar limit otherwise (same approximation the scalar mode stack
-uses). Supply all four components for tilted/structured fields where the
-true E/H relation matters; ``direction`` is applied by the source plane either way.
+field is filled in the forward quasi-plane-wave limit, ``H = (n / eta0)
+a x E`` with ``a`` the unit vector along ``+axis``: exact for a
+normal-incidence plane wave, the scalar limit otherwise (same approximation
+the scalar mode stack uses). Supply all four components for
+tilted/structured fields where the true E/H relation matters.
+
+**The mode frame.** The returned :class:`VectorMode` holds ``hx``/``hy`` in
+the frame every mode in this package uses, the one in which the wave
+travelling toward ``+axis`` carries ``Re(ex hy* - ey hx*) > 0``. On x- and
+z-normal cuts the in-plane pair ``(h, v)`` is right-handed about ``+axis``
+and those are the field's own ``(h_h, h_v)``. On a y-normal cut ``(x, z)``
+is left-handed about ``+y`` (``x cross z = -y``): a plane wave travelling
+toward ``+y`` with ``E`` along x has ``Hz = -n Ex / eta0`` in a medium of
+index ``n``, and the mode holds
+``(hx, hy) = (-h_h, -h_v)``. The conversion is made here, so the caller
+never applies it; the automatic fill above is written in the mode frame,
+``(hx, hy) = (n / eta0) (-e_v, +e_h)`` on every cut.
 
 The transverse-E pair is jointly L2-normalized (all components scaled
 together, keeping E/H a consistent Huygens pair); absolute launch strength is
@@ -52,8 +83,12 @@ What's not handled
   (``from photonhub.analysis.gaussian_beam import conjugate_fields``: the source plane stamps ``e^{+i w t}`` phasors).
 * **Recorded-monitor import**, a ``field_dft`` plane stores its four
   tangential components on ONE base-index coordinate set while each
-  component physically sits half a cell off it; feeding those arrays here
-  treats them as co-located (a <= half-cell registration blur). A
+  component physically sits half a cell off it, and its ``H`` half a cell
+  past ``E`` along the normal; feeding those arrays here treats them as
+  co-located. Read the plane through
+  :func:`~photonhub.analysis.colocated.colocated_fields` first, recorded one
+  cell thick along its normal, so that ``E`` and ``H`` share points, and
+  transpose its ``(h, v)`` planes to ``[iv, ih]``. A
   stagger-exact ``from_monitor`` importer is a follow-up.
 """
 
@@ -68,16 +103,32 @@ from scipy.interpolate import RegularGridInterpolator
 
 from ..components.sources import PointDipole
 from ..viz import _geometry as _geom
+from .eq_current_source import _in_plane_hand
 from .gaussian_beam import (_default_center, _modeled_watts, _plane_grids,
                             _resolve_index, _resolve_wavelength, conjugate_fields)
 from .mode_overlap import ETA0
 from .vector_modes import VectorMode
 from .yee_mode import _window_center_offset
-from .._compat import legacy_keywords
+from .._compat import caller_stacklevel, legacy_keywords
 
 __all__ = ["import_field", "import_source"]
 
 _AXES = ("x", "y", "z")
+
+# A supplied E and H warn as a backward pair when their net power along +axis
+# is below -_BACKWARD_PAIR_TOL times the most the same samples could carry,
+# sum |ex hy| + |ey hx|. That ratio is +1 for a wave travelling toward +axis
+# whose E and H are in phase (0.94 to 0.995 in size on a plane recorded by a
+# monitor, whose H sits half a cell past E), -1 toward -axis, and 0 for a
+# standing or evanescent field, whose E and H are in quadrature. A recorded
+# standing wave stays in quadrature: the DFT samples H at its true half-step
+# times, so the time stagger adds no phase. In quadrature each term is zero
+# to the round-off of its own product, about 1e-16 of it in double precision
+# and about 1e-7 for single-precision data, as the solver's fields are. So
+# 1e-3 sits four orders above the noisiest of them and three below a
+# travelling wave. A field closer to standing than that has no direction to
+# report.
+_BACKWARD_PAIR_TOL = 1e-3
 
 
 def _as_field(name: str, arr, nv: int, nh: int) -> np.ndarray:
@@ -113,6 +164,30 @@ def _interp(coords_v, coords_h, field):
         return (re(pts) + 1j * im(pts)).reshape(H.shape)
 
     return at
+
+
+def _warn_backward_pair(axis: str, ex, ey, hx, hy) -> None:
+    """Warn when a supplied E and H, held in the mode frame, carry their net
+    power toward ``-axis`` (``_BACKWARD_PAIR_TOL``). ``ex`` shares its sample
+    points with ``hy`` and ``ey`` with ``hx``. It changes nothing it is given."""
+    net = float(np.sum(np.real(ex * np.conj(hy) - ey * np.conj(hx))))
+    most = float(np.sum(np.abs(ex * hy) + np.abs(ey * hx)))
+    if not net < -_BACKWARD_PAIR_TOL * most:
+        return
+    message = (
+        f"The supplied E and H (h_h, h_v) describe a wave travelling toward "
+        f"-{axis}: their power through the plane runs toward -{axis}. "
+        f"import_field and import_source take the H of the wave travelling "
+        f"toward +{axis}, and import_source uses direction to choose the side "
+        f"the wave leaves on. To launch a wave that travels toward -{axis}, "
+        f"pass its E with the sign reversed, its own H and direction=\"-\": "
+        f"that launches it in phase (reversing its H instead gives the same "
+        f"power half a cycle shifted).")
+    if axis == "y":
+        message += (
+            " If you negated H by hand on a y-normal plane to launch toward +y "
+            "on 0.1.8, remove the negation: pass the field's own Hx and Hz.")
+    warnings.warn(message, UserWarning, stacklevel=caller_stacklevel())
 
 
 def _clip_window(sim, axis, h_c, v_c, half_w, half_v):
@@ -166,8 +241,22 @@ def import_field(
         Strictly-ascending sample coordinates of the arrays, RELATIVE to
         ``center_um``.
     h_h, h_v:
-        Optional transverse H (same shape/grid). Give both or neither;
-        omitted -> forward quasi-plane-wave fill (module docstring).
+        Optional transverse H (same shape/grid). On every cut they are the H
+        of the wave travelling toward ``+axis``, as its own components along
+        the same two in-plane axes, and :func:`import_source`'s
+        ``direction`` chooses the side the wave leaves on. On a y-normal cut
+        they are ``Hx`` and ``Hz``: a wave travelling toward ``+y`` with
+        ``E`` along x has ``Hz = -n Ex / eta0`` (``n`` the medium's index,
+        ``eta0`` the impedance of free space). For a wave that travels toward
+        ``-axis``, pass its E with the sign reversed and its own H, then
+        ``direction="-"`` in :func:`import_source` launches it in phase; a
+        pair whose own power runs toward ``-axis`` warns. A plane recorded
+        by a monitor goes in through
+        :func:`~photonhub.analysis.colocated.colocated_fields`, recorded one
+        cell thick along its normal, so that E and H share points; its
+        planes run ``(h, v)``, so transpose them to ``[iv, ih]``. Give both
+        or neither; omitted -> forward quasi-plane-wave fill (module
+        docstring).
     wlen_um, freq_hz, source_time:
         The frequency the profile is phased at (at most one of the first
         two; else ``source_time.freq0_hz``).
@@ -191,6 +280,12 @@ def import_field(
         ``yee_staggered``, six components on the window (``e_a = h_a = 0``),
         transverse-E jointly L2-normalized, ready for
         :func:`~photonhub.analysis.mode_devices.mode_monitor` or overlaps.
+        ``ex``/``ey`` are ``e_h``/``e_v``; ``hx``/``hy`` are in the mode
+        frame, the one in which the wave travelling toward ``+axis`` carries
+        ``Re(ex hy* - ey hx*) > 0``: ``h_h``/``h_v`` on an x- or z-normal
+        cut, their negatives on a y-normal one, whose in-plane pair (x, z)
+        is left-handed about ``+y``. As a mode-monitor or overlap reference
+        on a y-normal plane, pass ``thickness_axis="z"`` with it.
         To hand it to
         :func:`~photonhub.analysis.eq_current_source.equivalence_current_source`
         directly, pass ``conjugate_fields`` of it
@@ -251,9 +346,19 @@ def import_field(
         at_h2 = _interp(cv, ch, H2)
         hx = at_h1(*rel(grids["node_mid"]))
         hy = at_h2(*rel(grids["mid_node"]))
+        if _in_plane_hand(axis) < 0:
+            # The supplied H is the field's own (Hx, Hz) on this y-normal cut.
+            # The mode frame every consumer reads (the source plane's
+            # J = n x H, the overlap's forward power ex hy* - ey hx*) is the
+            # right-handed one, where the same wave's H has the other sign.
+            # Left as given, the J sheet came out reversed against M and the
+            # wave meant for +y left the plane toward -y.
+            hx, hy = -hx, -hy
+        _warn_backward_pair(axis, ex, ey, hx, hy)
     else:
-        # forward quasi-plane-wave fill: (h_h, h_v) = (n/eta0)(-e_v, +e_h),
-        # sampled at H's OWN locations (which its E partner shares in-plane).
+        # forward quasi-plane-wave fill, written in the mode frame on every
+        # cut: (hx, hy) = (n/eta0)(-e_v, +e_h), sampled at H's OWN locations
+        # (which its E partner shares in-plane).
         y0 = n_bg / ETA0
         hx = -y0 * at_e2(*rel(grids["node_mid"]))
         hy = +y0 * at_e1(*rel(grids["mid_node"]))
@@ -315,15 +420,46 @@ def import_source(
     """Launch an imported field map, the one-call custom excitation.
 
     :func:`import_field` (whose parameters this shares) plus the Huygens
-    source plane. ``power_watts`` (default 1 W) normalizes the launched power on the
-    engine's discrete Poynting quadrature exactly like the mode and beam
-    launches: the whole, unfolded device's power, so a profile centred on k
-    symmetry planes puts ``power_watts / 2^k`` into the modeled part;
-    ``None`` keeps the imported amplitude scale. Returns the ``PointDipole`` list for
-    ``Simulation.sources``. ``amplitude_threshold`` compares each field with
-    its own peak (default fraction 1e-6). Electric and magnetic currents at a
-    sample are kept or dropped together, and power is normalized on the kept
-    samples.
+    source plane. Returns the ``PointDipole`` list for
+    ``Simulation.sources``.
+
+    Parameters
+    ----------
+    h_h, h_v:
+        Optional transverse H, as for :func:`import_field`. On every plane
+        they are the H of the wave travelling toward ``+axis``, as its own
+        components along the plane's two in-plane axes, and ``direction``
+        chooses the side the wave leaves on. On a y-normal plane they are
+        ``Hx`` and ``Hz``: a wave travelling toward ``+y`` with ``E`` along
+        x has ``Hz = -n Ex / eta0`` (``n`` the medium's index, ``eta0`` the
+        impedance of free space). For a wave that travels toward ``-axis``,
+        pass its E with the sign reversed, its own H and ``direction="-"``:
+        that launches it in phase. Its H reversed instead gives the same
+        power half a cycle shifted, which matters only for phases, such as a
+        launch coherent with another source or an S-parameter phase, and is
+        unchanged from 0.1.8 (where a y-normal plane gave it from the wave's
+        own E and H). A pair whose own power runs toward ``-axis`` warns. A
+        plane recorded by a monitor
+        goes in through
+        :func:`~photonhub.analysis.colocated.colocated_fields`, recorded one
+        cell thick along its normal, so that E and H share points; its
+        planes run ``(h, v)``, so transpose them to ``[iv, ih]``.
+    direction:
+        ``"+"`` launches the wave the arrays describe toward ``+axis``.
+        ``"-"`` launches its mirror image toward ``-axis`` with E and H of
+        the opposite sign, a shift of half a cycle that leaves the power as
+        it is (exactly on a uniform mesh; on the one graded mesh checked, to
+        7e-5 of it).
+    power_watts:
+        Default 1 W. Normalizes the launched power on the engine's discrete
+        Poynting quadrature exactly like the mode and beam launches: the
+        whole, unfolded device's power, so a profile centred on k symmetry
+        planes puts ``power_watts / 2^k`` into the modeled part. ``None``
+        keeps the imported amplitude scale.
+    amplitude_threshold:
+        Compares each field with its own peak (default fraction 1e-6).
+        Electric and magnetic currents at a sample are kept or dropped
+        together, and power is normalized on the kept samples.
     """
     if direction not in ("+", "-"):
         raise ValueError(f"direction must be '+' or '-', got {direction!r}")

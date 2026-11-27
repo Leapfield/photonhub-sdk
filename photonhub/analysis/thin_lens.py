@@ -342,7 +342,10 @@ def thin_lens_source(
     normalizes the launched power on the engine's discrete Poynting
     quadrature like every other launch, as the whole, unfolded device's
     power (a beam centred on k symmetry planes puts ``power_watts / 2^k``
-    into the modeled part); parameters match
+    into the modeled part). A full-plane ``PowerMonitor`` reads
+    ``power_watts`` on a uniform mesh; on a graded mesh, including
+    ``auto_mesh``, it can read a few percent off (see the known
+    limitations). Parameters match
     :func:`thin_lens_beam` / :func:`~photonhub.analysis.gaussian_beam.gaussian_beam_source`.
     The beam converges onto ``focus_distance_um`` past the source plane: its
     recorded-convention mode is conjugated once for the source plane, which stamps

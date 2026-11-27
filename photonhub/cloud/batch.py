@@ -21,10 +21,11 @@ from ..components import Simulation
 from ..data import SimulationMismatchError
 from ..runners.batch import BatchResults, _check_batch_name
 from ..runners.local import SolverRunError
+from ..runners.progress import BatchLines, gpu_device, sim_id
 from .actions import _check_quote_grid
 from .client import HttpClient
 from .config import CloudError, get_config
-from ._defaults import resolve as resolve_defaults
+from ._defaults import explain_solver_refusal, resolve as resolve_defaults
 from ._spend_lock import SpendLocked, require_spend_unlocked
 from .run import (
     CloudJobTimeout,
@@ -103,7 +104,8 @@ def _accepted_quote(http: HttpClient, name: str, sim: Simulation,
                     limit: float, device: Optional[str], wire: dict,
                     solver=None) -> _AcceptedQuote:
     """Get and validate one server quote without submitting the job."""
-    estimate = http.estimate(wire, device=device, solver=solver)
+    with explain_solver_refusal(solver):
+        estimate = http.estimate(wire, device=device, solver=solver)
     if not isinstance(estimate, dict):
         raise CloudError(
             f"server estimate for batch entry {name!r} was not an object")
@@ -145,6 +147,20 @@ def _accepted_quote(http: HttpClient, name: str, sim: Simulation,
     return _AcceptedQuote(quote_id, float(usd), expires_at, margin_s)
 
 
+def _entry_line(lines: BatchLines, name: str, err, job_id, entry_sim_id):
+    """The counter line of a finished cloud entry. Its error is not shown:
+    the service's reason is service text, and ``BatchResults.errors`` keeps
+    it."""
+    if isinstance(err, CloudJobTimeout):
+        lines.finished_entry(
+            name, ok=False, job_id=job_id, sim_id=entry_sim_id,
+            outcome="stopped waiting after",
+            note="the job is still running and billing")
+    else:
+        lines.finished_entry(name, ok=err is None, job_id=job_id,
+                             sim_id=entry_sim_id)
+
+
 class Batch:
     """Named simulations submitted as independent cloud jobs.
 
@@ -175,7 +191,8 @@ class Batch:
     @_renamed_timeout
     def run(self, *, device="gpu", solver=None, max_workers: int = 4,
             wait_timeout_s: Optional[float] = None, max_usd=None,
-            max_usd_total=None, on_submit=None, on_complete=None) -> BatchResults:
+            max_usd_total=None, on_submit=None, on_complete=None,
+            quiet: bool = False) -> BatchResults:
         """Quote every entry, then submit within its accepted spend limit.
 
         ``max_usd`` is required and is either one per-job limit applied to all
@@ -214,6 +231,21 @@ class Batch:
         While the environment variable ``PHOTONHUB_SPEND_LOCK`` is set, the
         call raises :class:`~photonhub.cloud.CloudError` before its first
         request, as in :func:`~photonhub.cloud.run`.
+
+        Once every quote is accepted, the batch prints counter lines on
+        stderr: one per submission, naming the job ID that
+        :func:`~photonhub.cloud.resume` takes if this session is lost, one per
+        finished entry with its time, job ID and simulation ID
+        (``ph.spec_sha256(sim)[:12]``, as a single run shows it), and a last
+        line::
+
+            ph · batch of 10 · cloud GPU
+            ph · batch · ring_r5 submitted as job <job_id>
+            ph · batch 3/10 · ring_r5 done in 42s · job <job_id> · sim 3fa2c1d04b7e
+            ph · batch done: 9 succeeded, 1 failed in 7m12s
+
+        An entry whose wait ran out says the job is still running and billing.
+        There is no status line per job. ``quiet=True`` silences the lines.
         """
         require_spend_unlocked("ph.cloud.Batch.run")
         total_limit = (None if max_usd_total is None else
@@ -241,6 +273,12 @@ class Batch:
         total_quote = sum(quote.usd for quote in quotes.values())
         if total_limit is not None and total_quote > total_limit + 1e-9:
             raise _TotalCeilingRefused(total_quote, total_limit)
+        lines = ids = None
+        if not quiet:
+            ids = {name: sim_id(sim) for name, sim in self.simulations.items()}
+            lines = BatchLines(len(self.simulations))
+            kind = {True: " GPU", False: " CPU"}.get(gpu_device(device), "")
+            lines.begin(f"cloud{kind}")
         completed = {}
         submit_lock = threading.Lock()
         spend_lock = threading.Lock()
@@ -251,6 +289,8 @@ class Batch:
             name, sim = item
             quote = quotes[name]
             submission_attempted = False
+            if lines is not None:
+                lines.started(name)
             try:
                 http = HttpClient(cfg)
                 # Refresh, reserve and submit under one lock so concurrent
@@ -270,8 +310,9 @@ class Batch:
                     accepted_usd += quote.usd
                     submission_attempted = True
                     try:
-                        response = http.submit_job(wires[name], name=name, device=device,
-                                                   solver=solver, quote_id=quote.quote_id)
+                        with explain_solver_refusal(solver):
+                            response = http.submit_job(wires[name], name=name, device=device,
+                                                       solver=solver, quote_id=quote.quote_id)
                     except SpendLocked:
                         # The lock appeared after this batch started. The
                         # refusal is local and certain: nothing was sent, so
@@ -288,9 +329,11 @@ class Batch:
             except CloudError as e:
                 e.quote_usd = quote.usd if submission_attempted else 0.0
                 e.submission_attempted = submission_attempted
-                return name, None, e
+                return name, None, e, None
             except (SolverRunError, CloudJobTimeout) as e:
-                return name, None, e
+                return name, None, e, None
+            if lines is not None:
+                lines.submitted(name, job_id)
             if on_submit is not None:
                 with submit_lock:
                     try:
@@ -305,16 +348,18 @@ class Batch:
                             pass
             try:
                 return name, _finish_cloud_job(http, cfg, job_id,
-                                               timeout=timeout, simulation=sim), None
+                                               timeout=timeout, simulation=sim), None, job_id
             except (SolverRunError, CloudJobTimeout, CloudError, SimulationMismatchError) as e:
-                return name, None, e
+                return name, None, e, job_id
 
         with ThreadPoolExecutor(max_workers=max(1, max_workers)) as ex:
             futures = [ex.submit(_one, item) for item in self.simulations.items()]
             try:
                 for future in as_completed(futures):
-                    name, data, err = future.result()
+                    name, data, err, job_id = future.result()
                     completed[name] = (data, err)
+                    if lines is not None:
+                        _entry_line(lines, name, err, job_id, ids[name])
                     if on_complete is not None:
                         on_complete(name, data, err)
             except BaseException:
@@ -322,6 +367,8 @@ class Batch:
                     future.cancel()
                 ex.shutdown(cancel_futures=True)
                 raise
+        if lines is not None:
+            lines.end()
 
         results = {name: completed[name][0] for name in self.simulations
                    if completed[name][1] is None}

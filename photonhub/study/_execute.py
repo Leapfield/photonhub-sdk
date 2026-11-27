@@ -247,6 +247,11 @@ def _cloud_study_solver(store, solver, device):
         raise ValueError(
             "cannot resume cloud study with a different solver: "
             f"recorded solver={recorded_solver!r}, {passed_text}; {guidance}")
+    if isinstance(solver, str) and any(record.get("solver") == solver for record in records):
+        # The build this study recorded and keeps: a GPU that no longer runs
+        # it is answered with a new study path, not with another solver=.
+        from ..cloud._defaults import StudySolverCommit
+        solver = StudySolverCommit(solver)
     return solver
 
 
@@ -492,7 +497,7 @@ def run(samples, build, *, path, measure=None, cloud=False, retry_failed=False,
                 batch_result = batch.run(device=device or "gpu", solver=solver, max_workers=max_workers,
                                          wait_timeout_s=wait_timeout_s, max_usd=max_usd,
                                          max_usd_total=max(0.0, remaining), on_submit=on_submit,
-                                         on_complete=on_complete)
+                                         on_complete=on_complete, quiet=True)
             except _TotalCeilingRefused as exc:
                 raise CloudError(
                     f"study ceiling max_usd_total (${float(max_usd_total):.4f}); "
@@ -531,7 +536,7 @@ def run(samples, build, *, path, measure=None, cloud=False, retry_failed=False,
 
             batch.run(path_dir=store.path / "runs", solver_path=solver_path,
                       max_workers=max_workers, timeout=timeout, device=device,
-                      on_complete=on_complete)
+                      on_complete=on_complete, quiet=True)
     for job in preview.reused:
         digest, group = by_job[job]
         measure_job(digest, group)

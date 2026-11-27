@@ -568,6 +568,19 @@ def build_simulation(
     def monitor_center(port):
         return _centre(port, _TRANSV)
 
+    # The port modes below are solved in the plane's (horizontal, vertical)
+    # frame, ``_INPLANE``: the mode's own y lies along z on an x-normal plane
+    # and on a y-normal one alike. A readout lays the mode's y along
+    # ``thickness_axis``; left unset it takes the second axis of ``_TRANSV``,
+    # which is z on an x-normal plane but x on a y-normal one, so every
+    # y-normal plane was read against its mode turned 90 degrees (the cross
+    # arms of a plain strip crossing, uniform mesh at 10 cells per
+    # wavelength, read -49.6 dB where the solve frame and an x-normal twin
+    # read -13.7 dB). On an x-normal plane the value is the old default, so
+    # those planes read as before to the last digit.
+    def vertical(port) -> str:
+        return _INPLANE[port.axis][1]
+
     # Yee-native routing mode: solve_yee_mode reads the scene's OWN staggered eps
     # -> a grid-consistent discrete eigenmode (the standard
     # construction). The window is centred on the PORT's transverse position, so a
@@ -620,13 +633,18 @@ def build_simulation(
     outward_dir = "-" if inward_dir == "+" else "+"
 
     # Source: equivalence-current (Huygens) sheet from the Yee mode, injecting
-    # INWARD (opposite the input port's outward sign).
+    # INWARD (opposite the input port's outward sign). The sheet is built in
+    # the solve frame and does not read ``thickness_axis``; the aux mode
+    # source that ``mode_launch`` falls back to for a mode that cannot drive
+    # the sheet does. Both solves here record what the sheet needs (window
+    # placement, or provenance on a graded window), so no build reaches that
+    # fallback; the argument keeps it in the solve frame if one ever does.
     src_pos = plane_pos(in_port, _SRC_CLEARANCE_UM)
     in_mode = yee_mode(in_port, src_pos)
     launch_sources = mode_launch(
         shell, in_mode, axis=in_axis, position_um=src_pos,
         source_time=pulse, direction=inward_dir, power_watts=1.0,
-        center_um=launch_center(in_port),
+        center_um=launch_center(in_port), thickness_axis=vertical(in_port),
     )
 
     # Input monitor one gap downstream of the source (total-field side). Read
@@ -637,7 +655,8 @@ def build_simulation(
         shell, in_mode, axis=in_axis,
         position_um=plane_pos(in_port, _SRC_CLEARANCE_UM + _MON_GAP_UM),
         freqs_hz=freqs_hz, name="in", direction=inward_dir,
-        center_um=monitor_center(in_port), **monitor_kwargs,
+        center_um=monitor_center(in_port), thickness_axis=vertical(in_port),
+        **monitor_kwargs,
     )
 
     out_monitors: Dict[str, ModeMonitor] = {}
@@ -655,7 +674,8 @@ def build_simulation(
             shell, yee_mode(p, pos), axis=p.axis, position_um=pos,
             freqs_hz=freqs_hz, name=f"out_{monitor_index}",
             direction="+" if _sign(p) > 0 else "-",
-            center_um=monitor_center(p), **monitor_kwargs,
+            center_um=monitor_center(p), thickness_axis=vertical(p),
+            **monitor_kwargs,
         )
 
     # Pull every monitor plane's transverse faces inside the PML, onto (k+1/4)*dl

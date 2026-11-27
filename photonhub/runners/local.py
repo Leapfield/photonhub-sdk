@@ -10,6 +10,7 @@ know. Outputs land in the output directory as monitor binaries plus
 ``manifest.json`` (photonhub.data).
 """
 
+import hashlib
 import json
 import tempfile
 import threading
@@ -25,7 +26,8 @@ from ..capabilities import (check_device_support, engine_capabilities,
                             warn_implicit_dft_shutoff_unsupported)
 from ..components import Simulation
 from ..components.frame import write_client_state
-from ..data import RunResult
+from ..data import ResultMismatchError, RunResult, _is_input_digest
+from . import _output_dir
 from .phsolver import (
     SolverRunError,
     find_solver,
@@ -33,6 +35,7 @@ from .phsolver import (
     run_phsolver,
 )
 from .progress import default_renderer
+from .progress import sim_id as _sim_id
 from .._compat import caller_stacklevel
 
 # The phsolver process layer (discovery, command grammar, subprocess + event
@@ -182,12 +185,32 @@ def run_local(
 ) -> RunResult:
     """Run ``phsolver run sim.json --output <dir>`` and load the results.
 
+    **Live status.** Unless ``quiet=True`` or a ``progress`` callback is
+    given, the run draws its status on stderr. A header names the run and
+    where its outputs go::
+
+        ph · local CPU run · sim 3fa2c1d04b7e · 80x80x80 (0.5 Mcells) · 840 steps
+        ph · output /path/to/output_dir
+
+    then one status line, most useful first: the percent done and a bar, the
+    step count, the time since the run started, the ETA (``<=`` when
+    auto-shutoff may end the run sooner), the phase (``injecting`` or
+    ``ringdown``), the field decay against the shutoff threshold,
+    ``UNSTABLE`` if the run diverges, the throughput, and the simulated time.
+    A closing line names the simulation again: ``ph · sim 3fa2c1d04b7e done
+    in 0.5s · 840 steps · avg 876 Mcells/s``, or ``ph · sim 3fa2c1d04b7e ·
+    ERROR: <reason>``. The simulation ID is ``ph.spec_sha256(sim)[:12]``, so
+    the same Simulation shows the same ID on a local CPU or GPU run and on
+    the cloud. A GPU run says ``local GPU run`` and shows neither the device
+    nor its memory nor the throughput. In a terminal or a Jupyter notebook
+    the status line is redrawn in place (cut to the terminal's width in a
+    terminal); in a log or a pipe each update is a line of its own.
     ``progress`` (if given) receives every parsed JSON-lines event dict as it
-    arrives, and takes over the human surface. When ``progress`` is ``None`` a
-    default live status line (field decay vs. the shutoff threshold, phase,
-    stability, throughput, ETA) is rendered to stderr; pass ``quiet=True`` to
-    silence it. Either way the child runs with ``--progress none`` so Python is
-    the only thing drawing the status line.
+    arrives and replaces this display. Either way the child runs with
+    ``--progress none`` so Python is the only thing drawing the status line.
+    If ``progress`` raises, or the run is interrupted (Ctrl-C), the solver is
+    stopped and that exception reaches the caller unchanged; a second Ctrl-C
+    while the solver stops (up to 2 s) raises a new KeyboardInterrupt instead.
     ``log_file`` (if given) is forwarded to ``phsolver --log-file`` so the engine
     mirrors the full JSON-lines event stream (start, setup_progress during a
     long host setup, progress, done or error: field decay, phase, stability,
@@ -197,6 +220,21 @@ def run_local(
     created if needed.
     ``timeout`` (seconds) kills the solver and raises. Outputs go to
     ``output_dir`` (created if needed) or a fresh persistent temp directory.
+    One run at a time uses a directory: a run given an ``output_dir`` that
+    another run is using, in this process or another, is refused at once with
+    :class:`SolverRunError`, which names the directory (on a file system that
+    cannot lock files this warns, and only runs in this process are refused).
+    Nothing in a reused directory is removed. A run there that stops early
+    leaves the earlier run's results beside its own ``sim.json``, and
+    :class:`~photonhub.RunResult` refuses that directory with
+    :class:`~photonhub.ResultMismatchError`. A result from the earlier run
+    refuses to read a monitor, again or for the first time, while a later
+    run's rewrite of its file is still in place. Data already read is not
+    covered: an array can be a view of its file, so the later run changes
+    it, and a shorter later file can stop Python when the array is touched;
+    once a rewritten file is then removed or replaced, data already read
+    from it may be the later run's, with no refusal. ``.copy()`` what you
+    keep, or give each run its own ``output_dir``.
     ``device`` selects the backend, ``"cpu"`` (default when ``None``), ``"gpu"``,
     ``"gpu:N"``, ``"gpu:all"``, or ``"gpu:N,M,..."`` (multi-GPU z-decomposition);
     it is passed to ``phsolver
@@ -237,10 +275,12 @@ def run_local(
                 "solver_path to the SDK local runner.")
         raise SolverRunError(
             "phsolver engine binary not found. Local runs need the engine; "
-            "pip installs the Python client only. Either run on the cloud "
+            "pip installs the Python client only. Sign in with "
+            "`photonhub login`, then run `photonhub install`. "
+            "Or run on the cloud "
             "instead (ph.cloud.run_quoted(sim, solver='<full commit>', "
             "max_usd=...) needs no local engine when it names the solver "
-            "build), or point this client at an installed engine: pass "
+            "build), or point this client at an engine you already have: pass "
             "solver_path=, set $PHOTONHUB_SOLVER, record it with "
             "`photonhub install-solver --archive <file> --sha256 <digest>` "
             "or `photonhub link-solver <path>`, or put phsolver on PATH; "
@@ -259,6 +299,21 @@ def run_local(
     out_dir = Path(output_dir) if output_dir is not None else Path(
         tempfile.mkdtemp(prefix="photonhub-"))
     out_dir.mkdir(parents=True, exist_ok=True)
+    # One run at a time in a directory, for the whole run: a second one is
+    # refused at once instead of overwriting this one's input and results.
+    # Nothing an earlier run left in a reused directory is removed: a run that
+    # stops early leaves the earlier results beside its own sim.json, and
+    # RunResult refuses that pair (the manifest records the digest of the
+    # input it ran).
+    with _output_dir.claim(out_dir):
+        return _run_in(sim, out_dir, solver, progress=progress, timeout=timeout,
+                       device=device, quiet=quiet, log_file=log_file,
+                       cancel_event=cancel_event)
+
+
+def _run_in(sim: Simulation, out_dir: Path, solver: Path, *, progress, timeout,
+            device, quiet, log_file, cancel_event) -> RunResult:
+    """The run itself, in ``out_dir``, which the caller holds."""
     spec_path = out_dir / "sim.json"
     # to_wire_json (not a raw model_dump_json) so the canonical wire rules
     # apply — notably the omission of an unset pml_num_layers, which keeps
@@ -271,6 +326,9 @@ def run_local(
     caps = engine_capabilities(solver) if needs_caps else None
     wire_json, effective_dft_shutoff = _execution_wire_json(sim, device, caps)
     spec_path.write_text(wire_json + "\n", encoding="utf-8")
+    # The bytes as they landed (text mode writes CRLF on Windows): the solver
+    # records this digest of the file it ran in its manifest.
+    written_sha256 = hashlib.sha256(spec_path.read_bytes()).hexdigest()
     # What the wire does not carry (a fitted domain's origin, a symmetry fold,
     # declared ports), so RunResult(out_dir) later reads like this run's result;
     # also clears a record an earlier run left in a reused directory.
@@ -287,7 +345,9 @@ def run_local(
     # by the cloud executor). A caller-supplied progress callback owns the human
     # surface; otherwise render a default live status line unless silenced. The
     # child runs --progress none regardless, so Python is the only human surface.
-    renderer = default_renderer() if (progress is None and not quiet) else None
+    renderer = (default_renderer(device=device, sim_id=_sim_id(sim),
+                                 output_dir=out_dir)
+                if (progress is None and not quiet) else None)
     decay_trail = _DecayTrail()
 
     def _on_event(event: dict) -> None:
@@ -297,8 +357,14 @@ def run_local(
         elif renderer is not None:
             renderer(event)
 
-    done = run_phsolver(cmd, on_event=_on_event, timeout=timeout,
-                        cancel_event=cancel_event) or {}
+    try:
+        done = run_phsolver(cmd, on_event=_on_event, timeout=timeout,
+                            cancel_event=cancel_event) or {}
+    finally:
+        # A run stopped without a closing event (a timeout, a cancel, an
+        # interrupt) leaves no status line half drawn under what follows.
+        if renderer is not None:
+            renderer.end_line()
     advisory = decay_trail.plateau_advisory()
     if advisory:
         warnings.warn(advisory, stacklevel=caller_stacklevel())
@@ -334,7 +400,25 @@ def run_local(
     # .bin is still a solver failure — surface it as SolverRunError so callers
     # have a single exception surface, not a raw FileNotFoundError/ValueError.
     try:
-        return RunResult(out_dir, simulation=sim)
+        data = RunResult(out_dir, simulation=sim)
+    except ResultMismatchError as e:
+        raise SolverRunError(f"{_NOT_THIS_RUN.format(out_dir=out_dir)} {e}") from e
     except (OSError, ValueError, KeyError, json.JSONDecodeError) as e:
         raise SolverRunError(
             f"phsolver exited cleanly but its outputs are unreadable: {e}") from e
+    # Bound to the bytes this run wrote, not only to the sim.json found there:
+    # a program that does not take the directory's lock (an older client) can
+    # replace both, and two scenes that differ only in their run settings pass
+    # the reader's comparison.
+    recorded = data.provenance.get("input_sha256")
+    if _is_input_digest(recorded) and recorded.lower() != written_sha256:
+        raise SolverRunError(
+            f"{_NOT_THIS_RUN.format(out_dir=out_dir)} Its manifest.json records the "
+            f"input {recorded[:12]}, and this run wrote {written_sha256[:12]}.")
+    return data
+
+
+_NOT_THIS_RUN = (
+    "the results in {out_dir} are not this run's: another program wrote into this "
+    "output directory while the run used it. Run again with an output_dir no other "
+    "run uses.")

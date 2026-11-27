@@ -684,12 +684,19 @@ def plan_smatrix(
         # provenance for mode_monitor to take it from).
         h_name, v_name = _geom.in_plane_axes(p.axis)
         by_axis = {h_name: float(h_c), v_name: float(v_c)}
+        # The bank's arrays are in the solve frame: the mode's x along h and
+        # its y along v. The readout lays the mode's y along thickness_axis,
+        # and left unset it takes t2, which is v on an x- or z-normal plane
+        # and h on a y-normal one, so every y-normal port was read against
+        # its mode turned 90 degrees (a straight guide along y read
+        # |S21|^2 0.75 to 0.84 and |S11|^2 above 1). The solve frame's
+        # vertical axis is the only orientation the bank can be read in.
         mm = mode_monitor(
             simulation, bank[f_central], axis=p.axis,
             position_um=p.position_um, freqs_hz=freqs, name=p.name,
             direction=p.out_direction,
             center_um=tuple(by_axis[t] for t in _TRANSVERSE[p.axis]),
-            modes_by_freq=bank)
+            thickness_axis=v_name, modes_by_freq=bank)
         monitors[p.name] = mm
         sports.append(SPort(p.name, mm, out_direction=p.out_direction))
 
@@ -724,10 +731,18 @@ def plan_smatrix(
         # monitor reads. The bank's modes carry no solve provenance, so without
         # it mode_launch falls back to the domain centre and an off-centre port
         # (any arm of a 1 x 2 or 2 x 2 device) was driven beside its guide.
+        # thickness_axis is the solve frame's vertical axis, as on the monitor
+        # above. The equivalence-current sheet is built in that frame and does
+        # not read it; the aux ModeSource lays its profile out by it, and left
+        # unset drove a y-normal port with its mode turned 90 degrees. That is
+        # launch="aux", and also the default launch wherever the port window is
+        # graded: the bank's modes carry no solve provenance, so mode_launch
+        # cannot rebuild the sheet's ladder and falls back to the aux source.
         sources = mode_launch(
             simulation, centrals[p.name], axis=p.axis, position_um=src_pos,
             source_time=source_time, direction=p.in_direction,
             power_watts=power_watts, center_um=centers[p.name],
+            thickness_axis=_geom.in_plane_axes(p.axis)[1],
             modes_by_freq=banks[p.name], launch=launch)
         sims[p.name] = simulation.model_copy(update={
             "sources": tuple(sources),

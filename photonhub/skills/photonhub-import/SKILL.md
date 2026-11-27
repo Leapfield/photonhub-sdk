@@ -177,6 +177,11 @@ sim = ph.Simulation(
   `import_source` keeps x, y, z order: x-normal `(y, z)`, y-normal `(x, z)`, z-normal
   `(x, y)`. A y-normal monitor window uses the other order, and the wrong order runs
   with no error.
+- The `h_h` and `h_v` of `import_source` are the H of the wave travelling toward
+  +axis, its own components on every plane (`Hx`, `Hz` on a y-normal one), and
+  `direction` picks the side. For a wave travelling toward -axis, reverse the sign
+  of its E, keep its own H and pass `direction="-"`: that launches it in phase.
+  Reversing H instead gives the same power half a cycle shifted.
 - A reference run must keep the device's cells and stop rule. An empty scene gets its own graded
   mesh, which biases every ratio with no error. Use
   `ph.Simulation.from_wire_json(sim.to_wire_json()).with_changes(structures=(), run=sim.run)`.

@@ -277,7 +277,7 @@ def estimate(sim, *, device="gpu", solver=None) -> dict:
     """
     # Imported here, as everywhere in this module, to keep estimate and run on
     # exactly the same public device grammar and the same capability guard.
-    from ._defaults import resolve
+    from ._defaults import explain_solver_refusal, resolve
     from .run import _check_cloud_device_support, _validate_web_device
 
     device = _validate_web_device(device)
@@ -285,7 +285,8 @@ def estimate(sim, *, device="gpu", solver=None) -> dict:
     sim.check_runnable()
     http = HttpClient(get_config())
     device, solver = resolve(http, device, solver)
-    quote = http.estimate(wire, device=device, solver=solver)
+    with explain_solver_refusal(solver):
+        quote = http.estimate(wire, device=device, solver=solver)
     if not isinstance(quote, dict):
         raise CloudError("service estimate response was not an object")
     _check_quote_grid(sim, quote,
@@ -322,7 +323,7 @@ def _preflight(http_factory, sim, *, device, solver, max_usd,
     entry points uses the same client they submit with. The device and
     solver defaults are resolved on that client before the account request,
     unless the caller already resolved them."""
-    from ._defaults import resolve
+    from ._defaults import explain_solver_refusal, resolve
     from .run import (
         _check_cloud_device_support, _validate_quote_id, _validate_web_device,
     )
@@ -347,7 +348,8 @@ def _preflight(http_factory, sim, *, device, solver, max_usd,
     available = _service_amount(
         account_payload, "available_usd", context="account response")
 
-    quote = http.estimate(wire, device=device, solver=solver)
+    with explain_solver_refusal(solver):
+        quote = http.estimate(wire, device=device, solver=solver)
     if not isinstance(quote, dict):
         raise CloudError("service estimate response was not an object")
     quote_usd = _service_amount(quote, "usd", context="estimate")

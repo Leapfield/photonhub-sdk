@@ -53,7 +53,7 @@ from . import library
 from . import materials
 from .constants import c0, eps0
 from .cost import CostEstimate, quote
-from .data import RunResult, SimulationMismatchError
+from .data import ResultMismatchError, RunResult, SimulationMismatchError
 from .viewer import Viewer, view
 from .gds import GDSLayer, export_gds, import_gds, read_gds_cell_names
 from .hdf5 import convert_to_hdf5
@@ -118,7 +118,7 @@ from .subpixel_gradient import (
     subpixel_value_and_gradient,
 )
 
-__version__ = "0.1.8"
+__version__ = "0.1.9"
 
 __all__ = [
     "study",
@@ -177,6 +177,7 @@ __all__ = [
     "Viewer",
     "view",
     "SimulationMismatchError",
+    "ResultMismatchError",
     "SolverRunError",
     "Sphere",
     "Structure",
@@ -245,9 +246,6 @@ _RENAMED = {
     # acronyms in caps
     "GdsLayer": "GDSLayer",
     "TfsfBox": "TFSFBox",
-    # renamed after 0.1.7; removed in the release after the one that first
-    # ships mapped_medium, which may come before 0.2
-    "perturbed_medium": "mapped_medium",
 }
 
 # Removed in 0.1.6. These were renamed in 0.1.2 (the cross-solver rename) and
@@ -269,6 +267,10 @@ _REMOVED = {
     "run_async": "submit",
     "estimate_cost": "quote",
 }
+
+# Removed in 0.1.9. Renamed in 0.1.8 and kept for that one release as a
+# deprecated alias; it now fails with the current spelling too.
+_REMOVED_IN_019 = {"perturbed_medium": "mapped_medium"}
 
 
 def __getattr__(name):
@@ -292,7 +294,9 @@ def __getattr__(name):
             stacklevel=caller_stacklevel(),
         )
         return globals()[replacement]
-    current = _REMOVED.get(name)
-    if current is not None:
-        raise AttributeError(f"photonhub.{name} was removed in 0.1.6; use photonhub.{current}")
+    for release, removed in (("0.1.6", _REMOVED), ("0.1.9", _REMOVED_IN_019)):
+        current = removed.get(name)
+        if current is not None:
+            raise AttributeError(
+                f"photonhub.{name} was removed in {release}; use photonhub.{current}")
     raise AttributeError(f"module 'photonhub' has no attribute {name!r}")

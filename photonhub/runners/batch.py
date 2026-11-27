@@ -32,6 +32,7 @@ from typing import Callable, Dict, Iterator, List, Mapping, Optional, Tuple, Uni
 from ..components import Simulation
 from ..data import RunResult
 from .local import SolverRunError, run_local
+from .progress import BatchLines, gpu_device, sim_id
 
 # A batch key becomes an output subdirectory name, so it must be filesystem
 # safe — the same rule the engine applies to monitor names (components/base.py).
@@ -265,6 +266,7 @@ class Batch:
         timeout: Optional[float] = None,
         device: Optional[str] = None,
         on_complete: Optional[Callable[[str, Optional[RunResult], Optional[SolverRunError]], None]] = None,
+        quiet: bool = False,
     ) -> BatchResults:
         """Run every simulation, writing ``<path_dir>/<name>/`` per entry, and
         block until all finish. ``max_workers`` runs that many concurrently
@@ -276,12 +278,36 @@ class Batch:
         the returned :attr:`BatchResults.errors`, not raised. ``on_complete``
         receives ``(name, result, error)`` once per entry on the calling thread,
         after its result or error is stored. Callback exceptions propagate.
-        Queued entries are cancelled; runs already started finish first."""
+        Queued entries are cancelled; runs already started finish first.
+
+        Instead of a status line per run, the batch prints one counter line
+        per finished entry on stderr, with the entry's time and simulation ID
+        (``ph.spec_sha256(sim)[:12]``, as a single run shows it)::
+
+            ph · batch of 10 · local CPU · output sweep
+            ph · batch 3/10 · ring_r5 done in 42s · sim 3fa2c1d04b7e
+            ph · batch 4/10 · ring_r6 failed after 3s · sim 9b0e77a1c2d4
+            ph · batch done: 9 succeeded, 1 failed in 7m12s
+
+        ``quiet=True`` silences them, and so does a ``progress`` callback,
+        which then owns the display as it does for :func:`run_local`."""
         base = (Path(path_dir) if path_dir is not None
                 else Path(tempfile.mkdtemp(prefix="photonhub-batch-")))
         base.mkdir(parents=True, exist_ok=True)
+        # A progress callback owns the display, as in run_local.
+        lines = None
+        ids: Dict[str, Optional[str]] = {}
+        if not quiet and progress is None:
+            lines = BatchLines(len(self.simulations))
+            lines.begin(f"local {'GPU' if gpu_device(device) else 'CPU'} · "
+                        f"output {base}")
 
         def _run_one(name: str, sim: Simulation) -> RunResult:
+            if lines is not None:
+                lines.started(name)
+                # When the entry runs, not all up front: a large scene's
+                # digest takes time the first run should not wait for.
+                ids[name] = sim_id(sim)
             cb = ((lambda ev: progress(name, ev)) if progress is not None
                   else None)
             # quiet: concurrent entries would interleave their live status
@@ -305,6 +331,9 @@ class Batch:
                         # batch. Non-SolverRunError (programming bugs) still
                         # propagate and abort the run.
                         errors[name] = exc
+                    if lines is not None:
+                        lines.finished_entry(name, ok=name in results,
+                                             sim_id=ids.get(name))
                     if on_complete is not None:
                         on_complete(name, results.get(name), errors.get(name))
             except BaseException:
@@ -312,4 +341,6 @@ class Batch:
                     fut.cancel()
                 ex.shutdown(wait=True, cancel_futures=True)
                 raise
+        if lines is not None:
+            lines.end()
         return BatchResults(results, errors, base, list(self.simulations))

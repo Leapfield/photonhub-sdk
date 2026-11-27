@@ -1,9 +1,386 @@
 # Changelog: `photonhub` Python SDK
 
 All notable changes to the published SDK. Dates are release dates on PyPI.
-The desktop application and the solver engine share this version number.
+The version number is the Python client's. The local solver has a version
+of its own, which can be older: `photonhub which-solver --info` shows it.
 
-## Unreleased
+## 0.1.9 (2026-11-27)
+
+A client-only release. The local solver stays 0.1.8 (build `04e6e23d`), so
+`photonhub which-solver --info` and a result's provenance read 0.1.8; the
+wire schema remains 1.22.0-alpha.1.
+
+- **Two local runs no longer share an output directory.** Two runs given
+  the same `output_dir` at the same time overwrote each other's `sim.json`
+  and results, so one could return the other's data with no error.
+  `run_local`, `submit` and `Batch.run` now refuse a run whose `output_dir`
+  another run is using, in this Python process or another, at once and
+  before the solver starts; the error names the directory. Give each
+  concurrent run its own `output_dir`. The directory is freed however a run
+  ends, and a run whose process was killed does not block the next one. On
+  a disk that cannot lock files (some network shares) each run warns once,
+  and only runs in the same Python process are refused. Batches and studies
+  give every entry its own folder and run as before, except for batch keys
+  that differ only in letter case, such as `A` and `a`, which share one
+  folder on a disk that ignores case (the default on macOS): with
+  `max_workers` above 1 one of the two entries fails with that error, and
+  with `max_workers=1` the batch completes but reading the first entry
+  raises `ResultMismatchError`. Rename one key.
+- **`RunResult` refuses a directory that holds two runs' files.** A run stopped
+  early (a timeout, a cancel, Ctrl-C, a solver error) in a directory used
+  before left the earlier run's `manifest.json` and monitor files beside its
+  own `sim.json`, and `RunResult(path)` read them as the new run's.
+  `RunResult` now checks the `sim.json` beside the results, or the copy in
+  an HDF5 file, against the input the solver recorded running, and raises
+  `ph.ResultMismatchError`, a `ValueError` that names the directory, when
+  they differ. Run the simulation again in its own `output_dir`, or, to read
+  the monitor data alone, move `sim.json` and `client.json` out of the
+  directory. Nothing in the directory is removed, and a copy that only
+  changed line endings or the final newline still reads.
+  `convert_to_hdf5` refuses such a directory the same way, and a directory
+  read through an HDF5 file in it refuses a `sim.json` that is not the one
+  in that file (open the `.h5` file itself). A result opened earlier also
+  refuses to read a monitor, again or for the first time, or its
+  `sim.json`, while a later run's rewrite of that file is still in place.
+  Data you already read is not covered. An array can be a view of its
+  file, so the later run changes its values, and if the later file is
+  shorter, touching the array can stop Python, as in 0.1.8. Once a later
+  run has rewritten a file and it is then removed or replaced, data
+  already read from it, read again through the result too, may be the
+  later run's, with no refusal. Keep `.copy()` of what you hold across
+  runs, or give each run its own `output_dir`. The Workbench and the MCP
+  server still open such a directory, as before (the Workbench draws no
+  geometry for it), and the MCP server reports a later rewrite of a result
+  it ran itself as `result-unreadable`.
+- **`photonhub upgrade` moves the client and the local solver in one
+  command.** Signed in with `photonhub login` on an account with local
+  solver access, it asks the PhotonHub service which client and solver
+  version the account should run, and first shows the release notes link,
+  https://leapfield.ai/docs/release-notes/, whenever something would move.
+  Before pip changes anything it checks that pip runs here, downloads the
+  solver for this computer over https, checks its SHA-256 and contents, and
+  has its terms accepted: the terms are shown, and must be accepted, the
+  first time and whenever they change; off a terminal, such as in a
+  notebook, add `--accept-terms`. Only then does pip move the client in the
+  same Python environment, and the new client installs the solver beside the
+  previous one, which is kept; the output names the previous solver and the
+  `photonhub link-solver` line that goes back to it. The new solver's
+  license is activated during the upgrade; if that fails, or the new solver
+  does not run on this computer, the previous one is used again. If the
+  client moved but the solver step did not finish, the command says so and
+  how to finish it, and it reminds you to restart Python sessions and
+  Jupyter kernels that use photonhub. Nothing moves to an older version;
+  another build of the same version is installed when the service names
+  one. `photonhub upgrade --check` only says what would change, and
+  `--solver-only` leaves the client as it is. If pip cannot install the
+  client, or does not run in this environment (as in a uv environment made
+  without `--seed`), the command prints the lines to run by hand and
+  changes nothing else; an editable install of the client is never
+  replaced. It works once the service has switched solver delivery on, for
+  accounts with local solver access; until then it says the service does
+  not offer solver upgrades yet and changes nothing.
+- **`photonhub install` is the same command under a first-install name.**
+  On a computer with no solver, `photonhub login` then `photonhub install`
+  downloads, checks and installs the solver your account is offered; with
+  one installed it upgrades it, exactly as `photonhub upgrade` does, with the
+  same options. `photonhub install-solver`, which installs an archive or
+  link you already have, is unchanged. On Windows, where PhotonHub runs
+  inside WSL, a refusal for this computer's platform now says to install WSL
+  and run the commands in its Ubuntu window.
+- **The solver folder is no longer left writable by your group.** On Linux
+  systems whose default umask is 0002, such as Ubuntu, `photonhub install`
+  created `~/.cache/photonhub/solver` and its `current.json` writable by the
+  group, so `photonhub which-solver` warned twice that other users could
+  change which solver runs. The installer now creates its folders and files
+  with no write permission for the group or others, whatever the umask: 755
+  for folders and for executables in the archive, the solver among them,
+  and 644 for other files, or stricter when your umask is stricter.
+  Four commands also remove group and other write permission:
+  `photonhub install`, `photonhub upgrade`, `photonhub install-solver` and
+  `photonhub link-solver`. They change only what you own: the solver
+  folder, its `current.json` and `terms.json`, and everything under its
+  `versions/` folder. Files you added under `versions/` are included,
+  except a file with a second hard link. For the default folder, they also
+  change its parent, `~/.cache/photonhub`. A folder you chose with
+  `PHOTONHUB_SOLVER_HOME` is changed the same way, not only warned about.
+  `photonhub upgrade --check` changes nothing. Other files in the solver
+  folder, and a solver linked from elsewhere, are left as they are; so is a
+  solver folder that is itself a link, which `photonhub which-solver` goes
+  on warning about until you run the `chmod` it names. `photonhub
+  which-solver` now also warns when `~/.cache/photonhub` is writable by
+  others. The folders the client makes for the sign-in, the local license
+  and the cloud job cache, such as a missing `~/.config` or `~/.photonhub`,
+  are no longer created writable by your group either.
+- **A cloud GPU refusal of the solver build says what to do.** When a cloud
+  GPU refuses the solver build as not one it runs, the error now says what
+  to do: when the build came from this computer's installed solver, run
+  `photonhub upgrade`, and if that says up to date, pass `solver=` with a
+  build that GPU runs; when you named one with `solver=`, pass the current
+  release's solver; when a resumed study keeps the build it started with,
+  collect its finished jobs and use a new study path for new ones. This
+  applies to `estimate`, `preflight`, `run`, `submit`, `Batch` runs and
+  studies.
+- **Numbers move: `photonhub.replicate` now reads a port on a y arm in the
+  frame its mode was solved in.** `build_simulation` read every mode plane
+  facing +y or -y against its mode turned 90 degrees, with no error. That
+  reaches `BuiltSim.transmissions`, `metrics_db`, and the reports and
+  notebooks `replicate` writes. Planes on x arms read the same power as
+  before. The simulation sent to the solver is the same as before, so a run
+  you kept is still good. What an earlier result is worth:
+  - Input on an x arm: each port on a y arm read wrong, far too low in
+    every case we measured, in `transmission` and in `crosstalk_db`, or in
+    `insertion_loss_db` when it is the through port. On a plain crossing of
+    two 0.45 x 0.22 um silicon strips in oxide, the cross arms read -49.6 dB
+    where the corrected reading is -13.7 dB (uniform mesh, 10 cells per
+    wavelength in silicon, subpixel averaging on, no dispersion, 12 PML
+    layers, 1550 nm), and -69.6 and -71.3 dB on `mesh="auto"` with the same
+    settings. These come from one mesh and are not converged values; the
+    same crossing turned 90 degrees, read on x arms, gives -13.7 dB. The
+    reflection and every total-flux number (`total_transmission`,
+    `total_crosstalk_db`) are unaffected.
+  - Input on a y arm: the input plane read a tiny fraction of the launched
+    power (about 1e-9 on the oxide-clad crossing we measured, a few 1e-5 on
+    an air-clad guide), so every transmission, insertion loss and reflection
+    was meaningless, including those of ports on x arms. Total-flux numbers
+    are unaffected.
+
+  In both cases, if you kept the run's output folder, build the simulation
+  again with this version and the same arguments, load the folder with
+  `ph.RunResult`, and read it with `metrics_db`: the numbers come out
+  corrected. Numbers you saved, in a report, a JSON file or a notebook, keep
+  their old values.
+- **`photonhub whoami` says when a newer solver is available.** With local
+  solver access, and the sign-in kept in a file rather than the system
+  keyring, it now asks the service, for at most 5 seconds, and adds one line
+  such as `Solver 0.1.10 is available: run photonhub upgrade` (0.1.9 itself
+  ships with the 0.1.8 solver); it says nothing
+  about updates when the service does not answer. Local runs never ask.
+- **Numbers move: `import_source` and `import_field` now read the magnetic
+  field on a y-normal plane as the field's own `Hx` and `Hz`.** The rule, on
+  every plane: `h_h` and `h_v` are the H of the wave travelling toward
+  +axis, as its own components along the plane's two in-plane axes, and
+  `direction` chooses the side the wave leaves on. A wave travelling toward
+  +y with E along x has `Hz = -n Ex / eta0`, with n the index of the medium
+  and eta0 the impedance of free space. Through 0.1.8, on a y-normal plane
+  (`axis="y"`, in-plane axes x and z), that H was used with the wrong sign,
+  with no error. Only a call that passes both `axis="y"` and `h_h`, `h_v` is
+  affected. With `axis="x"` or `axis="z"`, or with no `h_h` and `h_v` (the
+  automatic plane-wave H), the sources are the same as before to the last
+  digit, on uniform and graded meshes alike.
+
+  Unless stated, the numbers below are for a Gaussian beam (field 1/e radius
+  1.5 um, 1550 nm, 1 W asked) in vacuum, in a scene one periodic cell thick,
+  with uniform cells, 8 PML layers, no dispersion, subpixel averaging on with
+  no interface for it to act on, and power read 0.5 um either side of the
+  plane. The silicon strip is a 0.5 x 0.22 um core (n 3.4738) in oxide
+  (n 1.444), with subpixel averaging (contour method) at its walls and
+  0.4 um of PML; its TE0 mode was recorded and launched again. Cells per
+  wavelength are counted in the medium, per guided wavelength for a mode.
+  Find your case by what your script passed:
+  1. **The field's own H of a wave travelling toward +y.** The old run
+     launched the wave backward. Run it again, with no code change. It sent
+     0.037 W the way you asked and 1.042 W the other way at 15.5 cells per
+     wavelength, and 0.002 W and 1.003 W at 62. It now sends 1.005 W and
+     0.0003 W, and 1.0005 W and 0.0002 W, as x- and z-normal planes always
+     did. The silicon strip, read through `colocated_fields` at 50 nm cells
+     (12.6 cells per guided wavelength), went from 0.065 W ahead and 1.065 W
+     behind to 1.0003 W and 0.0003 W. The direction is also right with a
+     different cell size along each axis, on graded meshes and in oxide.
+  2. **That H with its sign reversed by hand, to make it work, or the `hx`,
+     `hy` of a PhotonHub mode** (an `import_field` or `solve_yee_mode`
+     result passed back in on a y-normal plane, which holds H with that
+     sign). The old run was right. Pass the field's own H now: remove the
+     negation, or pass minus the mode's `hx`, `hy`. As it was, the same call
+     now launches the wave backward, and a new warning tells you so.
+  3. **That H, with `direction` reversed instead.** The old run went the way
+     you wanted, with too much power and part of it going the other way:
+     about 4 % of each at 15.5 cells per wavelength and 1 % at 31; in oxide
+     at 100 nm cells (10.7 cells per wavelength), 9 % too much and 8 % of a
+     watt the other way; for the silicon strip at 50 nm cells (12.6 cells
+     per guided wavelength), 6.5 % of each. Restore `direction` and run it
+     again.
+  4. **The own H of a wave travelling toward -y, with `direction="-"`**, for
+     example a recorded reflection launched again. That was right on 0.1.8
+     and is wrong now: the same call sends the wave toward +y, and warns.
+     Reverse the sign of E, keep its own H and keep `direction="-"`: that
+     launches the wave in phase. Reversing H instead gives the same power
+     half a cycle shifted, which matters only for phases, such as a launch
+     coherent with another source or an S-parameter phase, and is what the
+     0.1.8 run launched.
+
+  `import_field` and `import_source` now warn, on every plane, when the E
+  and H you pass carry their power toward -axis: no `direction` launches
+  such a pair right as it is. The warning changes nothing sent to the
+  solver. A plane recorded by a monitor goes in through `colocated_fields`,
+  from a monitor one cell thick along the plane's normal. Passed as
+  recorded, its H sits half a cell past its E: the silicon strip at 50 nm
+  cells then sent 1.078 W ahead and 0.017 W behind, against 1.0003 W and
+  0.0003 W through `colocated_fields`.
+
+  An `import_field` mode built with `h_h` and `h_v` on a y-normal plane had
+  the same wrong sign as a reference: a mode monitor read the forward beam
+  (100 nm cells) as 0.042 W forward and 1.046 W backward, and now reads
+  1.004 W and 0.00005 W. The stored fields of such a run are good if its
+  launch was; build the reference again and read them again (on a y-normal
+  plane, `mode_monitor` needs `thickness_axis="z"` for such a mode, as
+  before).
+- **`python -m photonhub` runs the `photonhub` command**, for an
+  environment whose scripts folder is not on the path.
+- **Clearer run status, with a simulation ID.** A local run now starts with
+  `ph · local CPU run · sim 3fa2c1d04b7e · 80x80x80 (0.5 Mcells) · 840
+  steps` and the output folder. Its status line leads with the percent, the
+  step count, the time elapsed and the ETA, then the phase and the field
+  decay, and shows simulated time in fs, ps or ns, so a short run no longer
+  reads `t=0.0ps`. The closing line names the simulation again. The ID is
+  `ph.spec_sha256(sim)[:12]`, the same for one simulation on a local CPU or
+  GPU run and on the cloud. In a Jupyter notebook the line now redraws in
+  place, as in a terminal.
+- **A GPU run no longer names the GPU.** A local GPU run says `local GPU
+  run` and shows neither the device's architecture nor its memory nor the
+  throughput. A CPU run keeps its throughput.
+- **Cloud runs say which job and which simulation.** `ph.cloud.run` starts
+  with `ph · cloud GPU job <job_id> submitted`, the simulation ID, grid and
+  step count; in a log every later line names the job too. Once the service
+  has reported two step counts, the step line adds an estimated time left,
+  such as `ETA <=1m20s` (a ceiling: auto-shutoff may end the run sooner).
+- **Batches print one line per finished entry.** `ph.Batch(...).run()` and
+  `ph.cloud.Batch(...).run()` say where the batch runs, then
+  `ph · batch 3/10 · ring_r5 done in 42s · sim <id>` per entry and a total at
+  the end. A cloud batch also prints each job ID as it is submitted, the ID
+  `ph.cloud.resume` needs if your session is lost. Pass `quiet=True` to
+  silence them; a local batch given a `progress=` callback prints none
+  either.
+- **`wb.run()` in the Workbench notebook shows the step count**, with the
+  bar and the ETA; before, its line never showed the step.
+- **Cloud jobs have a name by default.** A job from `ph.cloud.run` or
+  `ph.cloud.submit` without `name=` is named after your notebook or script
+  file (the file name only, never its folder), or else after the simulation,
+  such as `12 x 4 x 2 um, 1.55 um`, instead of "Untitled simulation" in the
+  account portal. Pass `name=` to choose your own, up to 256 characters. A
+  blank or non-text `name=`, or one over 256 characters, is now refused
+  before any request; `name=""` used to submit a job.
+- **Name your Workbench cloud runs.** The cloud run dialog has a Job name
+  box, filled in with the design's name. The Workbench adds a short ID, as
+  in `ring.sim.json · 3f9a1c0b`, so it can find the job if the connection
+  drops, and the paid-run confirmation shows the job name.
+- **A local run refused for a missing license says to sign in.** With a
+  solver that needs a license and no `photonhub login` on this computer, a
+  local run stopped with the solver's words alone, "local license denied:
+  local license is required", and no next step. The error keeps that line
+  and now adds: "The local solver needs a license, and you are not signed in
+  on this computer. Run `photonhub login` in a terminal, then run this
+  again." The step is also `SolverRunError.next_step`, and the MCP
+  `run_simulation` failure (`solver-run-failed`) carries it as its `fix`.
+  Nothing else changes: when a license is required is as in 0.1.8, and the
+  solver's other license refusals (an expired license, the clock, a
+  signature), a refusal with a sign-in saved, one inside Workbench and one
+  of a license you named yourself through the environment read as before.
+- **The MCP server says when a local run uses the network.** Its
+  instructions and the packaged agent skill said that no tool calls the
+  network. Since 0.1.8 that was not true of `run_simulation`: a local run
+  can contact the PhotonHub service to refresh the saved sign-in and to
+  activate or renew the solver license. Both texts now say so. That contact
+  carries no simulation inputs or results, no other tool calls the network,
+  and no behaviour changes.
+- **`capabilities` reports when a local run can use the network.** Its
+  `safety.network` flag was `false` whatever the solver. It is now `true`
+  when the solver found needs a license, as the released 0.1.8 solver does,
+  and `false` otherwise and inside Workbench. An agent that gates on the
+  flag will see it change. The shape of the report, `spends_money` and
+  `cloud_submission` are unchanged.
+- **`perturbed_medium` is removed.** It was renamed `mapped_medium` in 0.1.8
+  and stayed for that release as a deprecated alias. Reading the old name
+  (`ph.perturbed_medium` or `photonhub.perturbation.perturbed_medium`) now
+  raises `AttributeError` with the current spelling,
+  "photonhub.perturbed_medium was removed in 0.1.9; use
+  photonhub.mapped_medium"; Python turns that into a plain `ImportError:
+  cannot import name 'perturbed_medium'` for a `from ... import`. Replace
+  `perturbed_medium(` with `mapped_medium(`: the arguments, the behaviour and
+  the result are the same, and saved specs load as before.
+- **Messages for a missing solver lead with the sign-in route.** The error
+  of a local run with no solver, `photonhub which-solver`, the browser
+  preflight and the fixes of the `solver-not-found` and `engine-unavailable`
+  codes now say first to sign in with `photonhub login` and run `photonhub
+  install`. `photonhub install-solver`, for an archive you already have,
+  `photonhub link-solver` and `PHOTONHUB_SOLVER` follow as before. Only the
+  wording changes.
+- **A refused `simulation=` names the solver's version as the solver's.**
+  When `RunResult(path, simulation=...)` sends you to the SDK that ran a
+  result, the hint added "(solver 0.1.8)", which reads as the SDK's version.
+  A result records the solver's version only, and the client now has a
+  version of its own, so the hint reads "the SDK that ran it (the result
+  records the solver's version, 0.1.8, not the SDK's)".
+- **Numbers move: `plan_smatrix` and `run_smatrix` now read and launch a
+  y-normal port in the frame its mode was solved in.** Until now a port whose
+  guide runs along y was read against its mode turned 90 degrees, its width
+  and thickness exchanged, so every S-parameter into or out of such a port
+  was wrong, with no error. This reaches every S-matrix with a y-normal port,
+  declared with `SMatrixPort` or `ph.Port`, and every
+  `plan_component_smatrix` or `run_component_smatrix` study of a layout with
+  a port facing +y or -y, such as a 90 degree bend or a crossing. Ports along
+  x and z read exactly as before. What an earlier result is worth depends on
+  its mesh and its launch:
+  - On a mesh with one cell size on all three axes (`ph.UniformMesh`,
+    `ph.Mesh(dl_um=dl)` with one number, or `uniform=True`) with the default
+    launch, the launch was right and only the reading was wrong. A straight,
+    lossless silicon strip along y read `|S21|^2` between 0.75 and 0.84 and
+    `|S11|^2` above 1, where the same strip along x or z read 1 and 0; it now
+    reads along y what it reads along x (0.45 x 0.22 um in oxide, uniform
+    0.05 um cells, subpixel averaging on with the contour method, no
+    dispersion, 8 PML layers, three wavelengths around 1550 nm). The stored
+    runs of such a study are good: assembled again with a new plan, they read
+    the corrected values.
+  - On any other mesh, such as `ph.Mesh(cells_per_wlen=...)` without
+    `uniform=True` or a `dl_um` that differs between axes, or with
+    `launch="aux"`, the launch was turned as well, so the simulation itself
+    was wrong. Run it again: reading its stored fields again does not correct
+    it.
+
+  An S-matrix you saved, as a Touchstone file, a JSON model or numbers in a
+  notebook, keeps its old values in both cases. Ports on
+  `ph.Simulation(ports=...)` read through `RunResult` were not affected.
+- **Cloud requests refused at the same time no longer cancel each other's
+  new key.** With the cloud key from `photonhub login`, several requests of
+  one Python session can find the key refused at once, such as the jobs of
+  a `Batch` run, or of a study run with `max_workers` above 1. One of them
+  could then revoke the new key that another request, or another Python
+  process on the same computer, had just been given, and a request failed
+  with HTTP 401. Now one new key is made and every refused request retries
+  with it.
+- **A progress callback that raises now stops the local solver.** When the
+  `progress` function given to `ph.run_local`, `ph.submit` or a local
+  `ph.Batch` run raised an error, the solver ran on until its next progress
+  report, or to the end of the run when no report was due, and the call
+  waited for it before passing the error on. The solver is now stopped, and
+  killed if it has not exited within 2 seconds, and the error reaches you
+  unchanged. Ctrl-C during `ph.run_local` now stops the solver the same way,
+  so a Ctrl-C after the last progress report no longer lets the run finish
+  writing its outputs.
+- **An inward fabrication bias that closes a polygon is refused, not drawn
+  back.** A `PolygonProfile` whose negative `bias_um` was more than half the
+  polygon's width drew it again: a 0.6 x 0.1 um rectangle at `bias_um=-0.06`
+  rendered as a 0.48 x 0.02 um strip, and at `-0.15` with its full area.
+  Such a render now raises a `ValueError`, whatever `check_simple`. The
+  error names the two edges that met, says that the whole polygon closed, or
+  says that the polygon splits where a narrow part closes. Where a bias makes
+  the outline overlap itself, the error now says the bias caused it instead
+  of pointing at `check_simple=False`. Use a smaller `|bias_um|` or a wider
+  design. In `optimize_multi_case`, keep every feature at least `2 |dy|`
+  wide through the optimizer's bounds: the cases are solved in turn, so a
+  step that narrows a feature below that stops the run at that corner, after
+  the cases before it were solved. Every render that the bias does not close
+  is unchanged, one inexact case included. When an inward bias closes one
+  short edge that runs from a corner into a notch, and the polygon survives,
+  the outline is not exact near that edge: it keeps material the true offset
+  does not have, growing with the square of the extra bias. A later release
+  draws the exact outline.
+- **The reference no longer says a `PowerMonitor` reads a launch's
+  `power_watts` on any mesh.** A full-plane `PowerMonitor` reads the
+  `power_watts` of a mode or beam launch built cell by cell (the default) on
+  a uniform mesh. On a graded mesh, including `auto_mesh`, it can read a few
+  percent off; see the known limitations. The descriptions of
+  `PowerMonitor`, `GaussianBeam`, `mode_launch` and the beam sources now say
+  so. No result changes.
 
 ## 0.1.8 (2026-11-22)
 

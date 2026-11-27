@@ -42,6 +42,20 @@ from ._constants import C0 as _C0, engine_dt_s
 _AXES = "xyz"
 
 
+def _in_plane_hand(axis: str) -> float:
+    """``+1.0`` when the in-plane pair ``(h, v)`` of an ``axis``-normal cut is
+    right-handed about ``+axis`` (``h cross v = +axis``), ``-1.0`` when it is
+    left-handed: the sign of the permutation ``(h, v, axis)``. The pair is
+    :func:`~photonhub.viz._geometry.in_plane_axes`' sorted one, so the y-normal
+    cut, ``(x, z)``, is the left-handed one. The source plane's ``M`` sheet
+    and :func:`~photonhub.analysis.import_source.import_field`'s conversion of
+    a supplied ``H`` both read this one sign."""
+    a = _geom.axis_index(axis)
+    h_letter, v_letter = _geom.in_plane_axes(axis)
+    ih, iv = _AXES.index(h_letter), _AXES.index(v_letter)
+    return 1.0 if (ih - iv) * (iv - a) * (a - ih) > 0 else -1.0
+
+
 def _launched_power(mode, dl_um: float, wh_um=None, wv_um=None,
                     fold_low: Tuple[bool, bool] = (False, False),
                     keep: Optional[Tuple[np.ndarray, np.ndarray]] = None) -> float:
@@ -246,8 +260,11 @@ def equivalence_current_source(
     column of a one-cell (quasi-2-D) axis included. The normalization is the
     power the Yee scheme carries through the planes downstream, the continuum
     integral times ``cos(beta*dl/2)`` of the source plane's own cell,
-    so without symmetry a ``PowerMonitor`` or a port's ``mode_power`` downstream
-    reads ``power_watts`` back in watts. Under symmetry planes this builder is
+    so without symmetry a port's ``mode_power`` downstream reads
+    ``power_watts`` back in watts, and so does a ``PowerMonitor`` on a
+    uniform mesh; on a graded mesh, including ``auto_mesh``, the
+    ``PowerMonitor`` can read a few percent off (see the known
+    limitations). Under symmetry planes this builder is
     the primitive: ``power_watts`` is the power into the modeled part, so a
     source plane centered on k planes launches ``2^k * power_watts`` into the whole
     device, which is what the ``PowerMonitor`` and the port report. The
@@ -371,7 +388,7 @@ def _build_sheet(
     # launch put ~98% of the flux toward −y). The frame handedness s = sign of the
     # permutation (h, v, axis) restores M = −n̂×E in the physical frame (J is
     # already correct); s = +1 for x/z, −1 for y.
-    hand = 1.0 if (ih_ax - iv_ax) * (iv_ax - a) * (a - ih_ax) > 0 else -1.0
+    hand = _in_plane_hand(axis)
 
     from ..components.grid import graded_primary_spacings
 
@@ -610,9 +627,11 @@ def _build_sheet(
         # the wave at amplitude s in its OWN cell, and the power the Yee scheme
         # carries through every plane downstream is s^2 * p0 * cos(beta*half)
         # (the conserved staggered flux). Normalizing on that
-        # product makes power_watts the watts a PowerMonitor and the port's
-        # modal readout report, whatever cell either sits in; on p0 alone they
-        # read cos(beta*half) * power_watts (0.96 W at 8 cells per wavelength).
+        # product makes power_watts the watts the port's modal readout
+        # reports, whatever cell it sits in, and a PowerMonitor on a uniform
+        # mesh; on a graded mesh the PowerMonitor can read a few percent off
+        # (the known limitations). On p0 alone they read
+        # cos(beta*half) * power_watts (0.96 W at 8 cells per wavelength).
         half = 0.5 * dl if halfcell_a is None else halfcell_a
         p0 *= math.cos(beta * half)
         s = math.sqrt(float(power_watts) / abs(p0)) if p0 else 1.0

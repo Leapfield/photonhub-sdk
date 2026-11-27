@@ -13,7 +13,10 @@ keyring when the ``photonhub[license]`` extra finds a usable one, and
 otherwise in ``session.json`` in the user configuration directory, readable by
 its owner only and replaced atomically. ``session.json`` always holds the
 part that is not secret (account, entitlements, expiry dates), so
-``photonhub whoami`` never unlocks a keyring.
+``photonhub whoami`` never unlocks a keyring. When the sign-in is kept in
+``session.json`` and the account has local solver access, the command also
+sends the saved local-solver credential, unrefreshed, to ask whether a newer
+solver is available (``_upgrade.solver_note``).
 
 The service rotates the refresh token on every refresh, each refresh extends
 the sign-in, and a rotated token presented again ends the whole sign-in (the
@@ -53,6 +56,7 @@ import webbrowser
 from typing import Callable, Optional
 
 from . import local_license
+from ._folders import make_folders
 
 CLIENT_NAME = "PhotonHub SDK"
 #: The fixed name of both credentials an SDK sign-in mints.
@@ -389,7 +393,8 @@ def load(*, secrets: bool = True) -> Optional[SignIn]:
 
 
 def _write_private(path: Path, document: dict) -> None:
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # A missing ~/.config is made with no group or other write as well.
+    make_folders(path.parent, 0o700)
     fd, temporary = tempfile.mkstemp(prefix=".session-", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as file:
@@ -492,7 +497,7 @@ def _open_lock_file() -> int:
     home = config_home()
     path = home / "session.lock"
     try:
-        home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        make_folders(home, 0o700)
         return os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     except OSError as first:
         try:
@@ -1379,7 +1384,12 @@ def cloud_credentials(expected_service: Optional[str] = None) -> Optional[tuple[
 
 def remint_cloud_key(service: str, failed_key: str) -> Optional[str]:
     """A new cloud key after the service refused ``failed_key`` (HTTP 401);
-    None when the sign-in for ``service`` cannot provide one."""
+    None when the sign-in for ``service`` cannot provide one.
+
+    ``failed_key`` must be the key the refused request carried. When another
+    request or process already replaced it, the saved replacement is
+    returned and nothing is minted or revoked; only the saved key that was
+    refused, or one that has expired, is replaced and revoked."""
     if not _store_exists():
         return None
     with _locked():

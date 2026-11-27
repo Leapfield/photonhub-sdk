@@ -39,7 +39,10 @@ from typing import Union
 import numpy as np
 
 from .data import (
+    ResultMismatchError,
     RunResult,
+    _is_input_digest,
+    _same_input,
     validate_monitor_manifest_entry,
     validate_result_manifest_contract,
 )
@@ -146,11 +149,37 @@ def _read_monitor_blob(source, signature, path: Path, entry: dict,
     return raw
 
 
+def _checked_spec_bytes(out_dir: Path, manifest: dict):
+    """The bytes of the ``sim.json`` beside the outputs (None when there is
+    none), refused with :class:`ResultMismatchError` when they are not the
+    input the manifest records running: packing them together would make
+    one file of two runs."""
+    spec_path = out_dir / "sim.json"
+    if not spec_path.is_file():
+        return None
+    raw = spec_path.read_bytes()
+    provenance = manifest.get("provenance")
+    recorded = provenance.get("input_sha256") if isinstance(provenance, dict) else None
+    if _is_input_digest(recorded) and not _same_input(raw, recorded):
+        raise ResultMismatchError(
+            f"the monitor data in {out_dir} was not computed from the sim.json "
+            f"beside it (manifest.json records the input {recorded.lower()[:12]}), "
+            "so the two are not one run's result and are not packed together. "
+            "Run the simulation again with its own output_dir and convert that "
+            "result; to pack the monitor data alone, move sim.json and "
+            "client.json out of the directory.")
+    return raw
+
+
 def convert_to_hdf5(src: Union[str, Path],
                     dest: Union[str, Path, None] = None) -> Path:
     """Pack the raw-output directory ``src`` (or its ``manifest.json``) into a
     single HDF5 file. ``dest`` defaults to ``<src>/simulation.h5``. Returns the
-    written path. Requires ``h5py``."""
+    written path. Requires ``h5py``.
+
+    A directory whose ``sim.json`` is not the input its manifest records
+    running holds two runs' files and raises
+    :class:`~photonhub.ResultMismatchError` before anything is written."""
     try:
         import h5py
     except ImportError as exc:  # same pattern as gds._import_gdstk
@@ -166,6 +195,8 @@ def convert_to_hdf5(src: Union[str, Path],
     out_dir = manifest_path.parent
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     monitors = validate_result_manifest_contract(manifest, raw_files=True)
+    # Read once: the bytes checked are the bytes packed.
+    spec_bytes = _checked_spec_bytes(out_dir, manifest)
 
     dest = Path(dest) if dest is not None else out_dir / "simulation.h5"
     source_paths = [("manifest", manifest_path)] + [
@@ -226,12 +257,12 @@ def convert_to_hdf5(src: Union[str, Path],
                     # the first source's amplitude on frequency-domain
                     # arrays and read ports exactly as from the directory.
                     spec_path = out_dir / "sim.json"
-                    if spec_path.is_file():
+                    if spec_bytes is not None:
                         f.create_dataset(
                             "sim_json",
                             # Preserve CRLF/BOM exactly: provenance hashes the
                             # executed bytes, not normalized text newlines.
-                            data=spec_path.read_bytes().decode("utf-8"),
+                            data=spec_bytes.decode("utf-8"),
                             dtype=h5py.string_dtype("utf-8"))
                         # and its client state (a fitted domain's origin, the
                         # symmetry-plane record, declared ports), found where

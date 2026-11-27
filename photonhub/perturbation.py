@@ -291,23 +291,14 @@ def mapped_medium(base, *, temperature: Optional[SpatialMap] = None, dn_dT: Opti
                   permittivity_data=data)
 
 
-# --- deprecated alias (renamed after 0.1.7): removed in the release after
-# the one that first ships mapped_medium -------------------------------------
-_RENAMED = {"perturbed_medium": "mapped_medium"}
+# --- removed in 0.1.9: renamed in 0.1.8 and kept for that one release as a
+# deprecated alias; it now fails with the current spelling ---------------------
+_REMOVED = {"perturbed_medium": "mapped_medium"}
 
 
 def __getattr__(name):
-    replacement = _RENAMED.get(name)
-    if replacement is not None:
-        import warnings
-
-        from ._compat import caller_stacklevel
-
-        warnings.warn(
-            f"photonhub.perturbation.{name} was renamed to photonhub.perturbation."
-            f"{replacement}; the old alias will be removed in a future release.",
-            DeprecationWarning,
-            stacklevel=caller_stacklevel(),
-        )
-        return globals()[replacement]
+    current = _REMOVED.get(name)
+    if current is not None:
+        raise AttributeError(f"photonhub.perturbation.{name} was removed in 0.1.9; "
+                             f"use photonhub.perturbation.{current}")
     raise AttributeError(f"module 'photonhub.perturbation' has no attribute {name!r}")

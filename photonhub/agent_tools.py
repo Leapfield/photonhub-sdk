@@ -114,7 +114,13 @@ class CpuOnlyInfo(StrictModel):
 
 
 class SafetyInfo(StrictModel):
-    """Side effect flags for a local, read-only capability report."""
+    """What the local tools can do beyond this computer. ``spends_money`` and
+    ``cloud_submission`` are always false: no tool spends money or submits a
+    cloud job. ``network`` is true when a local run can contact the PhotonHub
+    service, which is when the solver found needs a license: the run can then
+    refresh the saved sign-in and activate or renew the solver license. That
+    contact carries no simulation inputs or results, and no other tool calls
+    the network."""
     spends_money: bool = False
     network: bool = False
     cloud_submission: bool = False
@@ -302,7 +308,10 @@ def get_schema(definition: str | None = None) -> SchemaInfo:
 
 def capabilities() -> Capabilities:
     """Return local, read-only photonhub.capabilities/1 solver facts."""
+    from .local_license import in_workbench
+
     solver = SolverInfo(found=False)
+    network = False
     try:
         path = find_solver()
         if path is not None:
@@ -317,6 +326,10 @@ def capabilities() -> Capabilities:
                 return json.loads(completed.stdout)
 
             info = probe("info")
+            # A run with a solver that needs a license can contact the service
+            # (local_license.prepare_for_run); Workbench keeps the license with
+            # its own sign-in, so the SDK contacts nothing there.
+            network = info.get("local_license_required") is True and not in_workbench()
             solver.version = info.get("version")
             solver.git_sha = info.get("git_sha")
             solver.gpu_available = info.get("gpu") is True
@@ -342,7 +355,8 @@ def capabilities() -> Capabilities:
                         devices=devices,
                         cpu_only_features=[CpuOnlyInfo(name=f.name, section=f.section, message=f.message)
                                            for f in capability_rules.CPU_ONLY_FEATURES],
-                        pinned_features=sorted(capability_rules.ENGINE_ADVERTISED_FEATURES))
+                        pinned_features=sorted(capability_rules.ENGINE_ADVERTISED_FEATURES),
+                        safety=SafetyInfo(network=network))
 
 
 def _loc_path(loc: tuple, raw: dict, kind: str) -> tuple[str | None, bool, str | None, str | None, int]:

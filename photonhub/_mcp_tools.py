@@ -8,6 +8,7 @@ from functools import wraps
 
 from . import agent_tools, schema
 from ._skill import read_skill
+from .data import ResultMismatchError
 from .error_codes import CodedError, error_catalog
 from .runners.phsolver import SolverRunError
 
@@ -25,7 +26,14 @@ def coded_errors(fn):
             raise
         except SolverRunError as exc:
             id_ = "solver-not-found" if "not found" in str(exc).lower() else "solver-run-failed"
-            raise CodedError(id_, message(exc)) from exc
+            # The step the run itself named (signing in, when the solver was
+            # handed no license) is a better fix than the code's general one.
+            # It is said once: the message keeps the solver's words only.
+            step = getattr(exc, "next_step", None)
+            text = message(exc)
+            if step:
+                text = text.replace("\n" + step, "", 1)
+            raise CodedError(id_, text, step) from exc
         except RuntimeError as exc:
             id_ = ("solver-run-failed" if fn.__name__ == "run_simulation" and
                    "--capabilities exited" in str(exc) else "internal-error")
@@ -46,6 +54,10 @@ def coded_errors(fn):
                    {"open_result", "result_summary", "convergence_report"}
                    else "internal-error")
             raise CodedError(id_, message(exc)) from exc
+        except ResultMismatchError as exc:
+            # the result's files belong to more than one run: the result, not
+            # the request, is what cannot be read
+            raise CodedError("result-unreadable", message(exc)) from exc
         except ValueError as exc:
             id_ = ("result-unreadable" if fn.__name__ in
                    {"open_result", "result_summary", "convergence_report"}

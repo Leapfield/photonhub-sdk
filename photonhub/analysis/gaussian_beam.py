@@ -745,11 +745,13 @@ def gaussian_beam_source(
 
     ``power_watts`` (default 1 W) is the beam power through the injection plane,
     normalized on the engine's own discrete Poynting quadrature over the
-    dipoles actually stamped, so a full-plane ``PowerMonitor`` below the
-    source plane reads it back in watts and a
+    dipoles actually stamped, so on a uniform mesh a full-plane
+    ``PowerMonitor`` below the source plane reads it back in watts and a
     transmission monitor reads an absolute fraction of the launch. Under symmetry planes it is the power of the whole, unfolded device. A beam
     centered on k planes puts ``power_watts / 2^k`` into the modeled part.
-    A full-plane ``PowerMonitor`` reports ``power_watts``.
+    A full-plane ``PowerMonitor`` reports ``power_watts``. On a graded mesh,
+    including ``auto_mesh``, the ``PowerMonitor`` can read a few percent off
+    it (see the known limitations).
     On a one-cell periodic
     (quasi-2-D) axis it is the power through that one cell's width;
     transmission ratios are normalization-invariant either way.

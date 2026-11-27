@@ -37,6 +37,8 @@ import atexit
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from ..runners.progress import (_dur, format_progress, format_setup_progress,
+                                gpu_device)
 from .notebook_channel import ChannelError, read_frame, write_frame, worker_environment
 
 _NOTEBOOK_DOC_VERSION = 1
@@ -188,7 +190,8 @@ class Workbench:
             data, session = self._kernel._hooks.run_local(
                 spec=copy.deepcopy(spec) if spec is not None else None,
                 device=device, timeout_s=timeout_s,
-                on_progress=self._print_progress)
+                on_progress=lambda progress, status: self._print_progress(
+                    progress, status, device))
         except KeyboardInterrupt:
             print("interrupt — cancelling the running simulation…")
             self._kernel._hooks.cancel_active_run()
@@ -214,29 +217,60 @@ class Workbench:
         self._kernel.emit_output(output)
         _release_pyplot_figure(figure)
 
-    def _print_progress(self, progress: Optional[dict], status: str) -> None:
-        self._kernel.print_progress_line(_progress_text(progress, status))
+    def _print_progress(self, progress: Optional[dict], status: str,
+                        device: Optional[str] = None) -> None:
+        self._kernel.print_progress_line(
+            _progress_text(progress, status, device))
 
     def __repr__(self) -> str:
         return ("Workbench(wb.spec, wb.apply(spec), wb.run(device='cpu'), "
                 "wb.result(), wb.show(figure))")
 
 
-def _progress_text(progress: Optional[dict], status: str) -> str:
+# Phases the Workbench line names when the event has no step count: the
+# engine's host setup, and the sidecar's checksum pass after the solve.
+_PROGRESS_PHASES = ("setup", "finalizing checksums")
+
+
+def _progress_text(progress: Optional[dict], status: str,
+                   device: Optional[str] = None) -> str:
+    """The ``wb.run()`` status line: ``run <status>``, then what the latest
+    solver event says, in the words of a local run's status line (percent,
+    bar, step count, ETA, phase, decay; the throughput only on a CPU run).
+    ``progress`` is the raw engine event (the step count is its ``total``);
+    ``device`` is the device the run was started with. Nothing here names
+    the GPU, and a malformed event leaves only ``run <status>``."""
+    head = f"run {status}"
     if not isinstance(progress, dict):
-        return f"run {status}"
-    step = progress.get("step")
-    n_steps = progress.get("n_steps") or progress.get("num_steps")
+        return head
+    try:
+        body = _progress_body(progress, status, bool(gpu_device(device)))
+    except Exception:  # noqa: BLE001 - a status line never fails the run
+        body = None
+    return f"{head} · {body}" if body else head
+
+
+def _progress_body(progress: dict, status: str, gpu: bool) -> Optional[str]:
+    kind = progress.get("event")
     phase = progress.get("phase")
-    parts = [f"run {status}"]
-    if phase:
-        parts.append(str(phase))
-    if isinstance(step, (int, float)) and isinstance(n_steps, (int, float)) and n_steps:
-        parts.append(f"step {int(step)}/{int(n_steps)}")
-    rate = progress.get("mcells_per_s")
-    if isinstance(rate, (int, float)):
-        parts.append(f"{float(rate):.1f} Mcells/s")
-    return " · ".join(parts)
+    if kind == "setup_progress":
+        return format_setup_progress(progress)
+    if kind == "done":
+        if status == "running" and phase == "finalizing checksums":
+            return phase
+        words = f"done in {_dur(progress.get('wall_s'))}"
+        steps = progress.get("steps_run")
+        return words + (f" · {int(steps)} steps" if steps else "")
+    if progress.get("step") is not None:
+        event = dict(progress)
+        if event.get("total") is None:
+            # earlier fakes and sidecars named the count n_steps
+            event["total"] = progress.get("n_steps") or progress.get("num_steps")
+        if event.get("total"):
+            return format_progress(event, gpu=gpu).lstrip()
+    if isinstance(phase, str) and phase in _PROGRESS_PHASES:
+        return phase
+    return None
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -1080,7 +1114,8 @@ class NotebookKernel:
                                             and live["stdout"].tell() < _STREAM_LIMIT):
                                         live["last_progress_at"] = now
                                         remaining = _STREAM_LIMIT - live["stdout"].tell()
-                                        live["stdout"].write((_progress_text(value, status) + "\n")[:remaining])
+                                        live["stdout"].write((_progress_text(
+                                            value, status, args.get("device")) + "\n")[:remaining])
                     data, session = self._hooks.run_local(
                         spec=args["spec"], device=args["device"],
                         timeout_s=args["timeout_s"], on_progress=progress)

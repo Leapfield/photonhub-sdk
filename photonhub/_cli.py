@@ -125,7 +125,8 @@ def _which(args) -> int:
         print("No solver found.")
         for note in notes:
             print(f"  note: {note}")
-        print("  Install one with `photonhub install-solver --url <link>`, or "
+        print("  Sign in with `photonhub login`, then run `photonhub install`. For an "
+              "archive or link you already have, use `photonhub install-solver`, or "
               "point at an existing binary with `photonhub link-solver <path>`.")
         return 1
     if env("SOLVER"):
@@ -249,13 +250,72 @@ def _logout(args) -> int:
 def _whoami(args) -> int:
     from . import _signin
     try:
-        return 0 if _signin.whoami() else 1
+        signed_in = _signin.whoami()
     except (_signin.SignInError, OSError) as exc:
         print(f"photonhub whoami: {exc}", file=sys.stderr)
         return 1
+    if signed_in:
+        from . import _upgrade
+        note = _upgrade.solver_note()  # silent on any failure, at most 5 s
+        if note:
+            print(note)
+    return 0 if signed_in else 1
 
 
-def main(argv=None) -> int:
+def _sha256_argument(text: str) -> str:
+    digest = text.strip().lower()
+    if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise argparse.ArgumentTypeError("expected 64 hexadecimal characters")
+    return digest
+
+
+def _run_upgrade(args) -> int:
+    """``photonhub upgrade`` and its second name, ``photonhub install``."""
+    from . import _signin, _upgrade
+    name = f"photonhub {args.command}"
+    try:
+        return _upgrade.upgrade(check=args.check, accept_terms=args.accept_terms,
+                                solver_only=args.solver_only,
+                                accepted_terms_sha256=args.accepted_terms_sha256,
+                                command=args.command)
+    except (KeyboardInterrupt, _signin.SignInCancelled):
+        print(f"\n{name}: cancelled.", file=sys.stderr)
+        return 130
+    except (_upgrade.UpgradeError, _signin.SignInError, solver_install.SolverInstallError,
+            OSError) as exc:
+        print(f"{name}: {exc}", file=sys.stderr)
+        return 1
+
+
+_UPGRADE_EPILOG = ("Needs `photonhub login` and local solver access. The terms that come with "
+                   "the solver are shown the first time and whenever they change, and must be "
+                   "accepted before it is installed. `photonhub install` and `photonhub upgrade` "
+                   "are one command; `install-solver` installs an archive or link you already "
+                   "have.")
+
+
+def _add_upgrade_parser(subcommands, name: str, *, help: str, description: str):
+    """One parser for ``upgrade`` and ``install``: the same options, handler
+    and exit codes under both names."""
+    command = subcommands.add_parser(name, help=help, description=description,
+                                     epilog=_UPGRADE_EPILOG)
+    command.add_argument("--check", action="store_true",
+                         help="only say what would change")
+    command.add_argument("--accept-terms", action="store_true",
+                         help="accept the solver's terms without a prompt, as "
+                              "needed off a terminal")
+    command.add_argument("--solver-only", action="store_true",
+                         help="leave the client as it is and move only the solver")
+    # The new client's half of a client move: the digest of the terms the
+    # old client had shown and accepted. With --solver-only, a stable
+    # contract from 0.1.9 on (the re-run always names `upgrade`).
+    command.add_argument("--accepted-terms-sha256", type=_sha256_argument,
+                         help=argparse.SUPPRESS)
+    command.set_defaults(func=_run_upgrade)
+    return command
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="photonhub",
         description="PhotonHub client utilities. The solver engine is a "
@@ -334,8 +394,32 @@ def main(argv=None) -> int:
     whoami = subcommands.add_parser(
         "whoami", help="show the saved sign-in and the local solver license",
         description="Read the saved sign-in and this computer's license "
-                    "without contacting the service or starting a run.")
+                    "without starting a run. With local solver access and the "
+                    "sign-in kept in a file rather than the system keyring, "
+                    "also ask the service, for at most 5 seconds, whether a "
+                    "newer solver is available; nothing is said about it when "
+                    "the service does not answer.")
     whoami.set_defaults(func=_whoami)
+
+    _add_upgrade_parser(
+        subcommands, "upgrade",
+        help="move the client and the local solver to the version your account "
+             "is offered",
+        description="Ask the PhotonHub service which client and solver this "
+                    "account should run, move the client with pip in this "
+                    "Python environment, then download, check and install the "
+                    "solver. Nothing moves to an older version, and the "
+                    "previous solver is kept.")
+    _add_upgrade_parser(
+        subcommands, "install",
+        help="install, or upgrade to, the solver and client version your "
+             "account's service names",
+        description="The same command as `photonhub upgrade`, named for a "
+                    "first install: ask the PhotonHub service which client and "
+                    "solver this account should run, then download, check and "
+                    "install the solver, moving the client with pip when it is "
+                    "older. On a computer that has a solver it upgrades it; "
+                    "nothing moves to an older version.")
 
     license_parser = subcommands.add_parser("license", help="manage the local solver's offline license")
     actions = license_parser.add_subparsers(dest="license_action", required=True)
@@ -346,7 +430,11 @@ def main(argv=None) -> int:
                                                   "the last one used, then the production service")
             action.add_argument("--remember", action="store_true", help="save credential in the operating-system keyring for automatic renewal")
         action.set_defaults(func=_license)
+    return parser
 
+
+def main(argv=None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
     if not getattr(args, "func", None):
         parser.print_help()

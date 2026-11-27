@@ -31,7 +31,7 @@ from typing import Any, Optional
 
 import numpy as np
 
-from ..data import RunResult
+from ..data import RunResult, _ViewerRunResult
 from .._compat import caller_stacklevel
 
 # complex -> real reducers for the `val` control
@@ -79,8 +79,14 @@ def load_result(path: str | Path) -> RunResult:
     ``sim.json`` in that frame, so the client state a run recorded beside it
     (the origin of a fitted domain, a symmetry fold, declared ports) is left
     aside here, where ``RunResult(path)`` in a script restores it.
+
+    A directory whose ``sim.json`` is not the input its manifest recorded,
+    which ``RunResult(path)`` refuses, opens here as before: the viewer shows
+    its monitor data and draws nothing from that ``sim.json``
+    (:func:`geometry_status` reports ``mismatch``), and a sealed run's files
+    are checked against its ledger's digests.
     """
-    data = RunResult(path, client_state=False)
+    data = _ViewerRunResult(path, client_state=False)
     sim = _restorable_cloud_simulation(data)
     if sim is None:
         return data
@@ -88,7 +94,7 @@ def load_result(path: str | Path) -> RunResult:
     # into the reader. Nothing has been read yet, so this costs one more
     # manifest parse, and only for a cloud cache entry whose stored spec
     # proved to be the executed input.
-    return RunResult(path, simulation=sim, client_state=False)
+    return _ViewerRunResult(path, simulation=sim, client_state=False)
 
 
 def _restorable_cloud_simulation(data: RunResult):
@@ -2136,8 +2142,9 @@ def solve_mode_source(sim, source_index: int, settings: dict):
     # than expanding a full Huygens sheet into thousands of PointDipoles.  The
     # solved profile is always normalized at 1 W of the whole, unfolded device
     #: on a folded document a profile centred on k symmetry
-    # planes carries 1/2^k W in the modeled part, and a full-plane PowerMonitor
-    # and the port read 1 W. Amplitude stays the explicit top-level multiplier
+    # planes carries 1/2^k W in the modeled part, and the port reads 1 W (a
+    # full-plane PowerMonitor too on a uniform mesh; a few percent off on a
+    # graded one). Amplitude stays the explicit top-level multiplier
     # it was before re-solving.
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)

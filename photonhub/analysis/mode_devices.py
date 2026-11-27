@@ -506,14 +506,17 @@ def mode_launch(
     solve window, including its center and widths. It ignores an explicit
     ``center_um``. Solve the mode at the intended center before launching it.
     ``power_watts`` sets the launched modal power
-    by scaling the source plane's dipole amplitudes: the port's ``mode_power`` and a
-    ``PowerMonitor`` downstream report that power in watts (``RunResult``
-    restores the engine's per-unit-amplitude normalization), while
-    ``transmission`` and every other ratio is unchanged by it. It is the
+    by scaling the source plane's dipole amplitudes: the port's ``mode_power``
+    reports that power in watts, and so does a ``PowerMonitor`` downstream on
+    a uniform mesh (``RunResult`` restores the engine's per-unit-amplitude
+    normalization), while ``transmission`` and every other ratio is unchanged
+    by it. It is the
     power of the whole, unfolded device: a launch centred on symmetry
     planes puts ``power_watts / 2`` per plane into the part the simulation
     models. The port and a full-plane ``PowerMonitor`` report ``power_watts``
-    for the whole device. The source window is recovered
+    for the whole device. On a graded mesh, including ``auto_mesh``, the
+    ``PowerMonitor`` can read a few percent off it (see the known
+    limitations). The source window is recovered
     from the mode's recorded placement, so the launch registers on the solve
     grid.
 
@@ -661,8 +664,10 @@ def mode_source_vector(
 
     and, with the H half a local cell ``h`` from the E plane, the Yee scheme
     carries ``P_t cos(beta h)`` through every plane downstream. The profiles
-    are scaled so that product is ``power_watts``: a ``PowerMonitor`` and the
-    port's modal power read it back. The integral runs over each sample's
+    are scaled so that product is ``power_watts``: the port's modal power
+    reads it back, and so does a ``PowerMonitor`` on a uniform mesh; on a
+    graded mesh the ``PowerMonitor`` can read a few percent off (see the
+    known limitations). The integral runs over each sample's
     area: the cell width along a cell-centred axis and the dual width along a
     node axis, halved on a symmetry plane or pmc wall. (The field-only L2
     normalization the FDE solver applies has arbitrary units, so a power

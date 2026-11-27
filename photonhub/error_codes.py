@@ -22,9 +22,13 @@ class ErrorCode:
     fix: str
 
 
-# Where a user without a local solver gets one: the archive is distributed by
-# invitation, so a fix never points at a source build.
-_SOLVER_ARCHIVE = ("The archive, for macOS 14 or later on Apple Silicon and Linux "
+# Where a user without a local solver gets one. Signed in, `photonhub install`
+# delivers it; `install-solver` is for an archive already in hand. The solver
+# is distributed by invitation, so a fix never points at a source build.
+_SOLVER_INSTALL = ("sign in with photonhub login, then run photonhub install. For a "
+                   "solver archive you already have, use photonhub install-solver, or "
+                   "set PHOTONHUB_SOLVER to an installed solver. ")
+_SOLVER_ARCHIVE = ("The solver, for macOS 14 or later on Apple Silicon and Linux "
                    "x86-64, is by invitation. Request an invitation at "
                    "https://leapfield.ai/#request.")
 
@@ -52,9 +56,8 @@ _GROUPS = {
     "device": {"cpu-only-feature": "Choose the CPU device for this feature."},
     "engine": {
         "engine-rejected": "Correct the spec according to the engine error.",
-        "engine-unavailable": ("To run engine validation, install the solver archive with "
-                               "photonhub install-solver, or set PHOTONHUB_SOLVER to an "
-                               "installed solver. " + _SOLVER_ARCHIVE),
+        "engine-unavailable": ("To run engine validation, install the local solver: "
+                               + _SOLVER_INSTALL + _SOLVER_ARCHIVE),
         "engine-error": "Check the local solver and retry validation.",
     },
     "setup-advisory": {
@@ -84,9 +87,7 @@ _GROUPS = {
         "unknown-definition": "Choose a definition name from get_schema().definitions.",
         "invalid-argument": "Provide valid argument values.",
         "spec-rejected": "Call validate_spec to inspect and correct the spec.",
-        "solver-not-found": ("Install the solver archive with photonhub install-solver, "
-                             "or set PHOTONHUB_SOLVER to an installed solver. "
-                             + _SOLVER_ARCHIVE),
+        "solver-not-found": "Install the local solver: " + _SOLVER_INSTALL + _SOLVER_ARCHIVE,
         "solver-run-failed": "Inspect the local solver error and retry.",
         "internal-error": "Report this error with the tool input and message.",
     },

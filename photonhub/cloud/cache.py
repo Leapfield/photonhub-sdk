@@ -6,6 +6,10 @@ raw files, and a private completion marker has been written. The marker is not
 accepted from an archive, so a crash or hostile payload cannot make a partial
 directory look complete.
 
+The folders that hold the cache entries, and any missing parent of them, are
+made with no group or other write bit whatever the umask (``make_folders``);
+each result directory itself starts as a private temporary folder.
+
 Beside those result directories the client also keeps the wire spec it
 submitted under each job id (:func:`store_spec`). ``ph.cloud.resume`` is handed
 an id and nothing else, so without it the reader cannot know the simulation and
@@ -34,6 +38,7 @@ from ._ids import validate_job_id
 from .client import HttpClient
 from .config import CloudConfig
 from .._compat import caller_stacklevel
+from .._folders import make_folders
 
 _CACHE_LOCKS = tuple(threading.Lock() for _ in range(64))
 _MAX_MANIFEST_BYTES = 64 * 1024 * 1024
@@ -181,7 +186,7 @@ def store_spec(cfg: CloudConfig, job_id: str, spec: dict) -> Optional[Path]:
     """
     out = spec_path(cfg, job_id)
     try:
-        out.parent.mkdir(parents=True, exist_ok=True)
+        make_folders(out.parent)
         handle_fd, tmp_name = tempfile.mkstemp(
             dir=out.parent, prefix=f".{out.name}.", suffix=".tmp")
         tmp = Path(tmp_name)
@@ -252,7 +257,9 @@ def store_client_state(cfg: CloudConfig, job_id: str, sim,
         state = client_state(sim, wire=wire)
         if state is None:
             return None
-        return write_json_atomic(client_state_path(cfg, job_id), state)
+        path = client_state_path(cfg, job_id)
+        make_folders(path.parent)
+        return write_json_atomic(path, state)
     except (OSError, TypeError, ValueError) as exc:
         warnings.warn(
             f"could not cache the client state of cloud job {job_id} ({exc}); "
@@ -328,7 +335,7 @@ def download_bundle(http: HttpClient, cfg: CloudConfig, job_id: str) -> Path:
     """Return a locally cached, validated result directory for ``job_id``."""
     out = job_dir(cfg, job_id)
     parent = out.parent
-    parent.mkdir(parents=True, exist_ok=True)
+    make_folders(parent)
 
     # The stripe prevents same-process threads from racing over a stale entry;
     # random private paths plus atomic rename preserve cross-process safety.
